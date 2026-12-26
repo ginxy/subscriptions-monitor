@@ -1,0 +1,176 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Subscriptions;
+
+public sealed record Dashboard(Reading[][] Series, string Warning);
+
+public sealed class Collector : IDisposable
+{
+    readonly string dataDir, sessions;
+    readonly ConcurrentQueue<string> pending = new();
+    readonly Dictionary<string, long> offsets = new(StringComparer.OrdinalIgnoreCase);
+    readonly List<Reading> samples = new();
+    readonly string history;
+    FileSystemWatcher? watcher;
+    long nextScan, earliest;
+    bool dirty;
+    string warning = "";
+    static readonly JsonSerializerOptions options = new() { IgnoreReadOnlyProperties = true };
+
+    public Collector(string dataDir, string sessions)
+    {
+        this.dataDir = dataDir;
+        this.sessions = sessions;
+        Directory.CreateDirectory(dataDir);
+        history = Path.Combine(dataDir, "history.json");
+        try
+        {
+            if (File.Exists(history))
+            {
+                var stored = JsonSerializer.Deserialize<History>(File.ReadAllBytes(history));
+                if (stored?.Values != null)
+                {
+                    earliest = stored.Since;
+                    samples.AddRange(stored.Values.Where(v => v?.Key != null && v.Provider is "Codex" or "Antigravity"));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        { warning = "History unreadable. Rebuilding from local data."; }
+    }
+
+    record History(long Since, Reading[] Values);
+
+    void Watch()
+    {
+        if (watcher != null || !Directory.Exists(sessions)) return;
+        watcher = new FileSystemWatcher(sessions, "*.jsonl") {
+            IncludeSubdirectories = true,
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite
+        };
+        watcher.Created += (_, e) => pending.Enqueue(e.FullPath);
+        watcher.Changed += (_, e) => pending.Enqueue(e.FullPath);
+        watcher.Renamed += (_, e) => pending.Enqueue(e.FullPath);
+        watcher.Error += (_, _) => pending.Enqueue("");
+        watcher.EnableRaisingEvents = true;
+    }
+
+    public Dashboard Refresh(long now, bool force = false, bool clear = false)
+    {
+        if (clear)
+        {
+            samples.Clear();
+            earliest = now + 1;
+            dirty = true;
+        }
+        long cutoff = Math.Max(earliest, now - 30 * 86400);
+        var incoming = new List<Reading>();
+        var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (pending.TryDequeue(out var file))
+        {
+            if (file.Length == 0) force = true;
+            else changed.Add(file);
+        }
+        try
+        {
+            Watch();
+            if (!Directory.Exists(sessions)) warning = "Codex session folder unavailable.";
+            else if (force || now >= nextScan)
+            {
+                nextScan = now + 120;
+                var files = new DirectoryInfo(sessions).EnumerateFiles("*.jsonl",
+                    new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true,
+                        AttributesToSkip = FileAttributes.ReparsePoint })
+                    .Where(f => f.LastWriteTimeUtc >= DateTimeOffset.FromUnixTimeSeconds(cutoff).UtcDateTime)
+                    .OrderByDescending(f => f.LastWriteTimeUtc).Take(96);
+                foreach (var f in files)
+                    if (!offsets.TryGetValue(f.FullName, out var size) || size != f.Length)
+                        changed.Add(f.FullName);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { warning = "Cannot scan all Codex sessions."; }
+        foreach (string file in changed)
+        {
+            try { Follow(file, incoming); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { offsets.Remove(file); }
+        }
+        try
+        {
+            string path = Path.Combine(dataDir, "antigravity.json");
+            if (File.Exists(path) && new FileInfo(path).Length < 65536)
+                incoming.AddRange(Parse.Antigravity(File.ReadAllBytes(path)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        { warning = "Cannot read the latest Antigravity snapshot."; }
+
+        if (samples.RemoveAll(s => s.Time < cutoff || s.Time > now + 60) > 0) dirty = true;
+        var valid = incoming.Where(s => s.Time >= cutoff && s.Time <= now + 60).ToArray();
+        if (valid.Length != 0 && valid.Any(s => !samples.Contains(s)))
+        {
+            // One observation per bucket per minute, keeping the newest in each minute.
+            var merged = samples.Concat(valid).OrderBy(s => s.Time)
+                .GroupBy(s => (s.Id, s.Time / 60)).Select(g => g.Last()).OrderBy(s => s.Time).ToArray();
+            if (!samples.SequenceEqual(merged))
+            {
+                samples.Clear();
+                samples.AddRange(merged);
+                dirty = true;
+            }
+        }
+        if (dirty)
+        {
+            try
+            {
+                File.WriteAllBytes(history + ".tmp", JsonSerializer.SerializeToUtf8Bytes(
+                    new History(earliest, samples.ToArray()), options));
+                File.Move(history + ".tmp", history, true);
+                dirty = false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { warning = "History could not be saved."; }
+        }
+        var latest = samples.GroupBy(s => (s.Provider, Key: s.Provider == "Codex" ? s.Key : "all"))
+            .ToDictionary(g => g.Key, g => g.Max(s => s.Time));
+        var result = samples.GroupBy(s => s.Id).Select(g => g.ToArray()).Where(series =>
+        {
+            var last = series[^1];
+            return last.Time == latest[(last.Provider, last.Provider == "Codex" ? last.Key : "all")];
+        }).OrderBy(g => g[0].Provider == "Codex" ? 0 : 1).ThenBy(g => g[0].Name).ToArray();
+        var status = new Dashboard(result, warning);
+        warning = "";
+        return status;
+    }
+
+    void Follow(string path, List<Reading> incoming)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        long length = stream.Length;
+        if (!offsets.TryGetValue(path, out long pos) || pos > length) pos = 0;
+        long start = Math.Max(pos, length - 512 * 1024);
+        if (start == length) return;
+        stream.Position = start;
+        var data = new byte[length - start];
+        var count = stream.ReadAtLeast(data, data.Length, throwOnEndOfStream: false);
+        int index = 0;
+        while (index < count)
+        {
+            int end = Array.IndexOf(data, (byte)'\n', index, count - index);
+            if (end == -1) break;
+            if (index > 0 || start == pos)
+                Parse.Codex(data.AsMemory(index, end - index), incoming);
+            index = end + 1;
+        }
+        offsets[path] = start + index;
+    }
+
+    public void Dispose() => watcher?.Dispose();
+}

@@ -1,0 +1,18 @@
+bin/
+obj/
+.vs/
+*.user
+*.tmp
+__pycache__/
+
+# Local investigation notes, diagnostics and user data
+/PLAN.md
+.env
+.env.*
+*.log
+*.jsonl
+history.json
+antigravity.json
+capture.active
+settings.json
+*.pdb
