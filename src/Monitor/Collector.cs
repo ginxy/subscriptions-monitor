@@ -8,7 +8,7 @@ using System.Text.Json.Serialization;
 
 namespace Subscriptions;
 
-public sealed record Dashboard(Reading[][] Series, string Warning);
+public sealed record Dashboard(Reading[][] Series, string Warning, SessionContext[] Contexts);
 
 public sealed class Collector : IDisposable
 {
@@ -17,6 +17,7 @@ public sealed class Collector : IDisposable
     readonly ConcurrentQueue<string> pending = new();
     readonly ConcurrentQueue<Reading> reports = new();
     readonly Dictionary<string, long> offsets = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, CodexSessionState> codexSessions = new(StringComparer.OrdinalIgnoreCase);
     readonly List<Reading> samples = new();
     readonly string history;
     FileSystemWatcher? watcher;
@@ -73,6 +74,9 @@ public sealed class Collector : IDisposable
         if (clear)
         {
             samples.Clear();
+            foreach (var state in codexSessions.Values) state.ResetReading();
+            try { File.Delete(Path.Combine(dataDir, "antigravity-sessions.json")); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             earliest = now + 1;
             dirty = true;
         }
@@ -96,7 +100,7 @@ public sealed class Collector : IDisposable
                     new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true,
                         AttributesToSkip = FileAttributes.ReparsePoint })
                     .Where(f => f.LastWriteTimeUtc >= DateTimeOffset.FromUnixTimeSeconds(cutoff).UtcDateTime)
-                    .OrderByDescending(f => f.LastWriteTimeUtc).Take(96);
+                    .OrderByDescending(f => f.LastWriteTimeUtc).Take(160);
                 foreach (var f in files)
                     if (!offsets.TryGetValue(f.FullName, out var size) || size != f.Length)
                         changed.Add(f.FullName);
@@ -123,6 +127,20 @@ public sealed class Collector : IDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         { warning = "Cannot read the latest Antigravity snapshot."; }
+
+        var agyContexts = new List<SessionContext>();
+        try
+        {
+            string sessionsPath = Path.Combine(dataDir, "antigravity-sessions.json");
+            if (File.Exists(sessionsPath) && new FileInfo(sessionsPath).Length < 65536)
+            {
+                var parsedSessions = Parse.AntigravitySessions(File.ReadAllBytes(sessionsPath));
+                if (parsedSessions.Count > 0 && parsedSessions.All(s => s.Time < now - SessionContext.MaxIdleSeconds))
+                    try { File.Delete(sessionsPath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                else agyContexts.AddRange(parsedSessions);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
 
         if (samples.RemoveAll(s => s.Time < cutoff || s.Time > now + 60) > 0) dirty = true;
         var valid = incoming.Where(s => s.Time >= cutoff && s.Time <= now + 60).ToArray();
@@ -159,7 +177,10 @@ public sealed class Collector : IDisposable
             // time instead of making that group disappear or look freshly read.
             return last.Provider == "Antigravity" || last.Time == latest[last.Key];
         }).OrderBy(g => g[0].Provider == "Codex" ? 0 : 1).ThenBy(g => g[0].Name).ToArray();
-        var status = new Dashboard(result, warning);
+        var contexts = SessionContext.SelectActive(
+            codexSessions.Values.Select(s => s.ToContext(now)).OfType<SessionContext>().Concat(agyContexts),
+            now, earliest);
+        var status = new Dashboard(result, warning, contexts);
         warning = "";
         return status;
     }
@@ -169,7 +190,28 @@ public sealed class Collector : IDisposable
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete);
         long length = stream.Length;
-        if (!offsets.TryGetValue(path, out long pos) || pos > length) pos = 0;
+        if (!offsets.TryGetValue(path, out long pos) || pos > length)
+        {
+            pos = 0;
+            codexSessions.Remove(path);
+        }
+        if (!codexSessions.TryGetValue(path, out var state))
+        {
+            state = new CodexSessionState();
+            codexSessions[path] = state;
+        }
+        if (!state.MetaParsed && length > 0)
+        {
+            stream.Position = 0;
+            var metaBuf = new byte[(int)Math.Min(length, 256 * 1024)];
+            int metaRead = stream.ReadAtLeast(metaBuf, metaBuf.Length, throwOnEndOfStream: false);
+            int metaEnd = Array.IndexOf(metaBuf, (byte)'\n', 0, metaRead);
+            if (metaEnd >= 0)
+            {
+                Parse.CodexMeta(metaBuf.AsMemory(0, metaEnd), Path.GetFileNameWithoutExtension(path), state);
+                state.MetaParsed = true;
+            }
+        }
         long start = Math.Max(pos, length - 512 * 1024);
         if (start == length) return;
         stream.Position = start;
@@ -181,7 +223,11 @@ public sealed class Collector : IDisposable
             int end = Array.IndexOf(data, (byte)'\n', index, count - index);
             if (end == -1) break;
             if (index > 0 || start == pos)
-                Parse.Codex(data.AsMemory(index, end - index), incoming);
+            {
+                var slice = data.AsMemory(index, end - index);
+                Parse.Codex(slice, incoming);
+                if (state.Interactive) Parse.CodexContext(slice, state);
+            }
             index = end + 1;
         }
         offsets[path] = start + index;

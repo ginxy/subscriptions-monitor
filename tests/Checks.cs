@@ -161,6 +161,7 @@ class Checks
                 File.WriteAllText(file,Event(time+3,23)+"\n");
                 Check(collector.Refresh(time+5,true).Series.All(g=>g.Length==1),"rotation");
             }
+            ContextChecks(root.CreateSubdirectory("contexts").FullName, time);
             if (args.Contains("--preview")) Preview(root.CreateSubdirectory("preview").FullName);
         }
         finally { root.Delete(true); }
@@ -225,13 +226,118 @@ class Checks
         Check(RunStep(now + 21700) == 0 && calls == 11, "disable persisted checks");
     }
 
+    static void ContextChecks(string directory, long now)
+    {
+        // Compaction threshold hints
+        var low = new SessionContext("Antigravity", "aaaa1111bbbb2222", "repo-a", "Gemini Carbon (High)", 45, 230000, 524288, "idle", now);
+        var mid = low with { UsedPercent = 64.2 };
+        var high = low with { UsedPercent = 82.0 };
+        Check(low.CompactionHint == "Healthy" && mid.CompactionHint == "Consider /compact" &&
+            high.CompactionHint == "Compact recommended", "context compaction threshold hints");
+
+        // Codex interactive vs subagent vs headless exec + compaction drop + task_complete idle transition
+        string dataDir = Directory.CreateDirectory(Path.Combine(directory, "data")).FullName;
+        string sessDir = Directory.CreateDirectory(Path.Combine(directory, "sessions")).FullName;
+        string interactiveFile = Path.Combine(sessDir, "interactive.jsonl");
+        string subagentFile = Path.Combine(sessDir, "subagent.jsonl");
+        string execFile = Path.Combine(sessDir, "exec.jsonl");
+        string Meta(string id, object source, string originator, object? threadSource, string cwd) => JsonSerializer.Serialize(new {
+            timestamp = DateTimeOffset.FromUnixTimeSeconds(now - 600), type = "session_meta",
+            payload = new { id, source, originator, thread_source = threadSource, cwd, base_instructions = "PRIVATE_INSTRUCTIONS" }
+        });
+        string Turn(long at, string model, string effort, string cwd) => JsonSerializer.Serialize(new {
+            timestamp = DateTimeOffset.FromUnixTimeSeconds(at), type = "turn_context",
+            payload = new { model, effort, cwd }
+        });
+        string Tok(long at, long lastTotal, long cumTotal, long window, int pct) => JsonSerializer.Serialize(new {
+            timestamp = DateTimeOffset.FromUnixTimeSeconds(at), type = "event_msg",
+            payload = new {
+                type = "token_count",
+                info = new {
+                    total_token_usage = new { input_tokens = cumTotal, output_tokens = 0, total_tokens = cumTotal },
+                    last_token_usage = new { input_tokens = lastTotal - 100, output_tokens = 100, total_tokens = lastTotal },
+                    model_context_window = window
+                },
+                rate_limits = new { limit_id = "codex", primary = new { window_minutes = 10080, used_percent = pct, resets_at = now + 50000 } }
+            }
+        });
+        string Done(long at) => JsonSerializer.Serialize(new {
+            timestamp = DateTimeOffset.FromUnixTimeSeconds(at), type = "event_msg",
+            payload = new { type = "task_complete" }
+        });
+
+        File.WriteAllText(interactiveFile, string.Join("\n",
+            Meta("conv-main-1", "vscode", "codex-tui", "user", @"C:\Users\secretuser\work\my-app"),
+            Turn(now - 120, "gpt-6.3-astra", "high", @"C:\Users\secretuser\work\my-app"),
+            Tok(now - 60, 210000, 9500000, 258400, 20)) + "\n");
+        File.WriteAllText(subagentFile, string.Join("\n",
+            Meta("conv-sub-1", new { subagent = new { parent_thread_id = "conv-main-1" } }, "codex-tui", "subagent", @"C:\Users\secretuser\work\my-app"),
+            Turn(now - 50, "gpt-6.3-astra", "medium", @"C:\Users\secretuser\work\my-app"),
+            Tok(now - 40, 240000, 240000, 258400, 21)) + "\n");
+        File.WriteAllText(execFile, string.Join("\n",
+            Meta("conv-exec-1", "exec", "codex_exec", "user", @"C:\Users\secretuser\work\batch"),
+            Turn(now - 30, "gpt-6.3-astra", "medium", @"C:\Users\secretuser\work\batch"),
+            Tok(now - 20, 250000, 250000, 258400, 22)) + "\n");
+
+        using (var collector = new Collector(dataDir, sessDir))
+        {
+            var d = collector.Refresh(now, true);
+            Check(d.Series.Length == 1 && d.Series[0][^1].Used == 22, "subagent and exec rate limits still feed quota");
+            Check(d.Contexts.Length == 1 && d.Contexts[0].Provider == "Codex" && d.Contexts[0].Folder == "my-app" &&
+                d.Contexts[0].Model == "gpt-6.3-astra (high)" && d.Contexts[0].UsedTokens == 210000 &&
+                d.Contexts[0].WindowTokens == 258400 && d.Contexts[0].CompactionHint == "Compact recommended" &&
+                d.Contexts[0].State == "working" && !d.Contexts[0].Title.Contains("secretuser"),
+                "interactive Codex context tracked while excluding subagents and exec");
+
+            // Compaction drop + task_complete transitions to idle
+            File.AppendAllText(interactiveFile, Tok(now - 10, 42000, 9600000, 258400, 23) + "\n" + Done(now - 9) + "\n");
+            d = collector.Refresh(now, true);
+            Check(d.Contexts.Length == 1 && d.Contexts[0].UsedTokens == 42000 && d.Contexts[0].UsedPercent < 20 &&
+                d.Contexts[0].CompactionHint == "Healthy" && d.Contexts[0].State == "idle",
+                "Codex compaction drops context and task_complete marks idle");
+
+            // Antigravity sessions: Orchestrator handoff, 3h expiry, same-folder idle superseding, concurrent working kept
+            var agyFile = Path.Combine(dataDir, "antigravity-sessions.json");
+            File.WriteAllText(agyFile, JsonSerializer.Serialize(new {
+                Sessions = new System.Collections.Generic.Dictionary<string, object> {
+                    ["1111222233334444"] = new { Folder = "subscriptions-monitor", Model = "Gemini Carbon (High)", UsedPercent = 72.5, UsedTokens = 380000L, WindowTokens = 524288L, State = "idle", Observed = now - 600 },
+                    ["5555666677778888"] = new { Folder = "subscriptions-monitor", Model = "Gemini Helium (High)", UsedPercent = 18.0, UsedTokens = 94000L, WindowTokens = 524288L, State = "idle", Observed = now - 30 },
+                    ["9999aaaabbbbcccc"] = new { Folder = "other-repo", Model = "Gemini Neon (High)", UsedPercent = 62.0, UsedTokens = 325000L, WindowTokens = 524288L, State = "working", Observed = now - 20 },
+                    ["ddddeeeeffff0000"] = new { Folder = "expired-repo", Model = "Gemini Neon (High)", UsedPercent = 91.0, UsedTokens = 477000L, WindowTokens = 524288L, State = "idle", Observed = now - SessionContext.MaxIdleSeconds - 60 }
+                }
+            }));
+            d = collector.Refresh(now, true);
+            Check(d.Contexts.Length == 3 &&
+                d.Contexts.All(c => c.Folder != "expired-repo") &&
+                d.Contexts.Count(c => c.Provider == "Antigravity" && c.Folder == "subscriptions-monitor") == 1 &&
+                d.Contexts.Single(c => c.Provider == "Antigravity" && c.Folder == "subscriptions-monitor").Model == "Gemini Helium (High)" &&
+                d.Contexts[0].Folder == "other-repo",
+                "Antigravity sessions prune >3h idle, supersede older idle session in same folder, and sort fullest first");
+
+            // Concurrently working older session in same folder is NOT superseded
+            File.WriteAllText(agyFile, JsonSerializer.Serialize(new {
+                Sessions = new System.Collections.Generic.Dictionary<string, object> {
+                    ["1111222233334444"] = new { Folder = "subscriptions-monitor", Model = "Gemini Carbon (High)", UsedPercent = 72.5, UsedTokens = 380000L, WindowTokens = 524288L, State = "working", Observed = now - 120 },
+                    ["5555666677778888"] = new { Folder = "subscriptions-monitor", Model = "Gemini Helium (High)", UsedPercent = 18.0, UsedTokens = 94000L, WindowTokens = 524288L, State = "idle", Observed = now - 30 }
+                }
+            }));
+            d = collector.Refresh(now, true);
+            Check(d.Contexts.Count(c => c.Provider == "Antigravity" && c.Folder == "subscriptions-monitor") == 2,
+                "concurrently working session in same folder stays visible");
+
+            // Clear history wipes active contexts and deletes antigravity-sessions.json
+            d = collector.Refresh(now, true, true);
+            Check(d.Contexts.Length == 0 && !File.Exists(agyFile), "clear history resets active session contexts");
+        }
+    }
+
     // Optional real local preview. The normal tests above use only synthetic data.
     static void Preview(string scratch)
     {
         var app = new App();
         app.InitializeComponent();
         var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SubscriptionsMonitor");
-        foreach (var name in new[] { "history.json", "antigravity.json" })
+        foreach (var name in new[] { "history.json", "antigravity.json", "antigravity-sessions.json" })
             if (File.Exists(Path.Combine(local,name))) File.Copy(Path.Combine(local,name),Path.Combine(scratch,name));
         var window = new MainWindow(new Collector(scratch, scratch)) { ShowInTaskbar=false, Left=-6000, Top=-6000, WindowStartupLocation=WindowStartupLocation.Manual };
         window.Show();
@@ -242,7 +348,8 @@ class Checks
             timer.Stop();
             var codex = (ItemsControl)window.FindName("CodexRows");
             var agy = (ItemsControl)window.FindName("AgyRows");
-            Console.WriteLine($"Codex rows: {codex.Items.Count}, Antigravity rows: {agy.Items.Count}");
+            var ctx = (ItemsControl)window.FindName("ContextRows");
+            Console.WriteLine($"Codex rows: {codex.Items.Count}, Antigravity rows: {agy.Items.Count}, Context rows: {ctx.Items.Count}");
             var bmp = new RenderTargetBitmap((int)window.ActualWidth,(int)window.ActualHeight,96,96,PixelFormats.Pbgra32);
             bmp.Render((Visual)window.Content);
             var encoder = new PngBitmapEncoder();

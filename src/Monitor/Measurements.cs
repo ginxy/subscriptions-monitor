@@ -1,9 +1,77 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace Subscriptions;
+
+public sealed record SessionContext(string Provider, string Session, string Folder, string Model,
+    double UsedPercent, long? UsedTokens, long? WindowTokens, string State, long Time)
+{
+    public const int MaxIdleSeconds = 3 * 3600;
+    public bool IsWorking => State is "working" or "thinking" or "tool_use" or "reviewing";
+    public string Title => string.IsNullOrEmpty(Folder) ? Model : $"{Folder} · {Model}";
+    public string CompactionHint => UsedPercent >= 80 ? "Compact recommended" :
+        UsedPercent >= 60 ? "Consider /compact" : "Healthy";
+
+    public static SessionContext[] SelectActive(IEnumerable<SessionContext> items, long now, long minTime = 0)
+    {
+        long cutoff = Math.Max(minTime, now - MaxIdleSeconds);
+        var valid = items.Where(s => s != null && s.Time >= cutoff && s.Time <= now + 60 &&
+                !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Model) &&
+                double.IsFinite(s.UsedPercent) && s.UsedPercent is >= 0 and <= 100)
+            .GroupBy(s => $"{s.Provider}/{s.Session}", StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(s => s.Time).First())
+            .ToList();
+
+        var kept = new List<SessionContext>();
+        foreach (var group in valid.GroupBy(s => string.IsNullOrEmpty(s.Folder)
+            ? $"*{s.Provider}/{s.Session}" : $"{s.Provider}:{s.Folder}", StringComparer.OrdinalIgnoreCase))
+        {
+            var ordered = group.OrderByDescending(s => s.Time).ToArray();
+            kept.Add(ordered[0]);
+            for (int i = 1; i < ordered.Length; i++)
+                if (ordered[i].IsWorking && now - ordered[i].Time <= 300)
+                    kept.Add(ordered[i]);
+        }
+        return kept.OrderByDescending(s => Math.Round(s.UsedPercent, 1))
+            .ThenByDescending(s => s.Time)
+            .ToArray();
+    }
+}
+
+public sealed class CodexSessionState
+{
+    public bool MetaParsed { get; set; }
+    public bool Interactive { get; set; }
+    public string SessionHash { get; set; } = "";
+    public string Folder { get; set; } = "";
+    public string Model { get; set; } = "";
+    public double? UsedPercent { get; set; }
+    public long? UsedTokens { get; set; }
+    public long? WindowTokens { get; set; }
+    public long Time { get; set; }
+    public bool Working { get; set; }
+
+    public void ResetReading()
+    {
+        UsedPercent = null;
+        UsedTokens = null;
+        WindowTokens = null;
+        Time = 0;
+        Working = false;
+    }
+
+    public SessionContext? ToContext(long now)
+    {
+        if (!Interactive || !UsedPercent.HasValue || string.IsNullOrEmpty(SessionHash)) return null;
+        string model = string.IsNullOrEmpty(Model) ? "Codex" : Model;
+        string state = Working && now - Time <= 180 ? "working" : "idle";
+        return new("Codex", SessionHash, Folder, model, UsedPercent.Value, UsedTokens, WindowTokens, state, Time);
+    }
+}
 
 public sealed record Reading(string Provider, string Key, int Minutes, long Time, long? Reset,
     double? Used, double? Remaining = null, bool Disabled = false)
@@ -37,6 +105,131 @@ public static class Parse
     static double? Value(JsonElement e, string key) =>
         e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number &&
         v.TryGetDouble(out double d) && double.IsFinite(d) ? d : null;
+    static string? Text(JsonElement e, string key) =>
+        e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()?.Trim() : null;
+
+    public static string HashId(string raw) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)))[..16].ToLowerInvariant();
+
+    public static string FolderLeaf(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var s = raw.Trim();
+        if (s.IndexOfAny(['/', '\\']) < 0) return "";
+        s = s.TrimEnd('/', '\\');
+        int sep = s.LastIndexOfAny(['/', '\\']);
+        if (sep < 0 || sep + 1 >= s.Length) return "";
+        var leaf = s[(sep + 1)..].Trim();
+        return ValidFolderName(leaf) ? leaf : "";
+    }
+
+    static bool ValidFolderName(string? leaf) =>
+        leaf is { Length: > 0 and <= 48 } && leaf is not ("." or "..") &&
+        leaf.All(c => char.IsLetterOrDigit(c) || c == ' ' || "-._()".Contains(c));
+
+    public static string CleanModel(string? model, string? effort = null)
+    {
+        if (string.IsNullOrWhiteSpace(model)) return "";
+        var s = model.Trim();
+        if (!string.IsNullOrWhiteSpace(effort))
+        {
+            var e = effort.Trim();
+            if (e.Length is > 0 and <= 16 && !s.Contains($"({e})", StringComparison.OrdinalIgnoreCase))
+                s = $"{s} ({e})";
+        }
+        return s.Length is > 0 and <= 64 && s.All(c => char.IsLetterOrDigit(c) || c == ' ' || "-._()/·+:".Contains(c)) ? s : "";
+    }
+
+    public static void CodexMeta(ReadOnlyMemory<byte> line, string fallbackId, CodexSessionState state)
+    {
+        if (line.Length == 0 || line.Length > 262144 || line.Span.IndexOf("\"session_meta\""u8) < 0) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (Text(root, "type") != "session_meta" ||
+                !root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object) return;
+            if (payload.TryGetProperty("thread_source", out var tsrc))
+            {
+                if (tsrc.ValueKind == JsonValueKind.Object) { state.Interactive = false; return; }
+                if (tsrc.ValueKind == JsonValueKind.String &&
+                    string.Equals(tsrc.GetString(), "subagent", StringComparison.OrdinalIgnoreCase))
+                { state.Interactive = false; return; }
+            }
+            if (payload.TryGetProperty("source", out var src))
+            {
+                if (src.ValueKind == JsonValueKind.Object) { state.Interactive = false; return; }
+                if (src.ValueKind == JsonValueKind.String)
+                {
+                    var s = src.GetString();
+                    if (string.Equals(s, "exec", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(s, "subagent", StringComparison.OrdinalIgnoreCase))
+                    { state.Interactive = false; return; }
+                }
+            }
+            if (string.Equals(Text(payload, "originator"), "codex_exec", StringComparison.OrdinalIgnoreCase))
+            { state.Interactive = false; return; }
+            var id = Text(payload, "id") ?? Text(payload, "session_id") ?? fallbackId;
+            if (string.IsNullOrEmpty(id)) return;
+            state.Interactive = true;
+            state.SessionHash = HashId(id);
+            var folder = FolderLeaf(Text(payload, "cwd"));
+            if (folder.Length > 0) state.Folder = folder;
+            var model = CleanModel(Text(payload, "model"));
+            if (model.Length > 0) state.Model = model;
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or FormatException or InvalidOperationException) { }
+    }
+
+    public static void CodexContext(ReadOnlyMemory<byte> line, CodexSessionState state)
+    {
+        if (!state.Interactive || line.Length == 0 || line.Length > 65536) return;
+        var span = line.Span;
+        bool hasTurn = span.IndexOf("\"turn_context\""u8) >= 0;
+        bool hasToken = !hasTurn && span.IndexOf("\"token_count\""u8) >= 0;
+        bool hasDone = !hasTurn && !hasToken && (span.IndexOf("\"task_complete\""u8) >= 0 ||
+            span.IndexOf("\"turn_aborted\""u8) >= 0 || span.IndexOf("\"turn_complete\""u8) >= 0);
+        if (!hasTurn && !hasToken && !hasDone) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            var type = Text(root, "type");
+            if (!root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object) return;
+            if (type == "turn_context")
+            {
+                var model = CleanModel(Text(payload, "model"), Text(payload, "effort"));
+                if (model.Length > 0) state.Model = model;
+                var folder = FolderLeaf(Text(payload, "cwd"));
+                if (folder.Length > 0) state.Folder = folder;
+                state.Working = true;
+                return;
+            }
+            if (type != "event_msg") return;
+            var ptype = Text(payload, "type");
+            if (ptype is "task_complete" or "turn_aborted" or "turn_complete")
+            {
+                state.Working = false;
+                return;
+            }
+            if (ptype != "token_count") return;
+            state.Working = true;
+            if (!payload.TryGetProperty("info", out var info) || info.ValueKind != JsonValueKind.Object) return;
+            var win = Value(info, "model_context_window");
+            if (win is not (> 0 and <= 1e12)) return;
+            if (!info.TryGetProperty("last_token_usage", out var last) || last.ValueKind != JsonValueKind.Object) return;
+            var tot = Value(last, "total_tokens");
+            if (tot == null && Value(last, "input_tokens") is double inp) tot = inp + (Value(last, "output_tokens") ?? 0);
+            if (tot is not (>= 0 and <= 1e12)) return;
+            var time = root.GetProperty("timestamp").GetDateTimeOffset().ToUnixTimeSeconds();
+            if (Timestamp(time) == null || time < state.Time) return;
+            state.UsedTokens = (long)Math.Round(tot.Value);
+            state.WindowTokens = (long)Math.Round(win.Value);
+            state.UsedPercent = Math.Clamp(100.0 * tot.Value / win.Value, 0, 100);
+            state.Time = time;
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or FormatException or InvalidOperationException) { }
+    }
 
     public static void Codex(ReadOnlyMemory<byte> line, List<Reading> output)
     {
@@ -67,6 +260,8 @@ public static class Parse
 
     private record Bucket(double? Fraction, double? Remaining, long? Reset, bool Disabled);
     private record Snapshot(DateTimeOffset Observed, Dictionary<string,Bucket> Buckets);
+    private record StoredSession(string? Folder, string? Model, double? UsedPercent, long? UsedTokens, long? WindowTokens, string? State, long? Observed);
+    private record SessionsSnapshot(Dictionary<string, StoredSession>? Sessions);
 
     public static List<Reading> Antigravity(byte[] data)
     {
@@ -79,6 +274,28 @@ public static class Parse
             double? used = b.Fraction is >= 0 and <= 1 ? 100 * (1 - b.Fraction) : null;
             result.Add(new("Antigravity", key, 0, snapshot.Observed.ToUnixTimeSeconds(), Timestamp(b.Reset),
                 used, b.Remaining >= 0 ? b.Remaining : null, b.Disabled));
+        }
+        return result;
+    }
+
+    public static List<SessionContext> AntigravitySessions(byte[] data)
+    {
+        var result = new List<SessionContext>();
+        var snapshot = JsonSerializer.Deserialize<SessionsSnapshot>(data);
+        if (snapshot?.Sessions == null) return result;
+        foreach (var (key, s) in snapshot.Sessions)
+        {
+            if (s == null || key.Length is 0 or > 64 || !key.All(char.IsAsciiLetterOrDigit)) continue;
+            var model = CleanModel(s.Model);
+            var time = Timestamp(s.Observed);
+            if (model.Length == 0 || time == null || s.UsedPercent is not (>= 0 and <= 100) || !double.IsFinite(s.UsedPercent.Value))
+                continue;
+            var folder = ValidFolderName(s.Folder) ? s.Folder!.Trim() : "";
+            var rawState = s.State?.Trim().ToLowerInvariant();
+            var state = rawState is "idle" or "working" or "thinking" or "tool_use" or "reviewing" ? rawState : "idle";
+            long? used = s.UsedTokens is >= 0 ? s.UsedTokens : null;
+            long? win = s.WindowTokens is > 0 ? s.WindowTokens : null;
+            result.Add(new("Antigravity", key, folder, model, s.UsedPercent.Value, used, win, state, time.Value));
         }
         return result;
     }

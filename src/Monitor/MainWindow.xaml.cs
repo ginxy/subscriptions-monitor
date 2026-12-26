@@ -142,6 +142,13 @@ public partial class MainWindow : Window
         _ => "<1m"
     };
     static string Num(double value) => value is > 0 and < .01 ? "<0.01" : value.ToString("0.##");
+    static string Tokens(long count) => count switch
+    {
+        >= 1_000_000 => $"{count / 1_000_000d:0.##}M",
+        >= 100_000 => $"{Math.Round(count / 1000d):0}k",
+        >= 1_000 => $"{count / 1000d:0.#}k",
+        _ => count.ToString()
+    };
     static string Rate(double? value, bool percent) => value == null ? "—" :
         $"{(value is > 0 and < .001 ? "<0.001" : value.Value.ToString("0.###"))} {(percent ? "pp" : "units")}/h";
     static string AsOf(Trend[] rows, long now)
@@ -181,6 +188,34 @@ public partial class MainWindow : Window
         };
     }
 
+    object ContextRow(SessionContext s, long now)
+    {
+        bool working = s.IsWorking && now - s.Time <= 300;
+        var ink = s.UsedPercent >= 80 ? "#C45127" : s.UsedPercent >= 60 ? "#C57B14" :
+            s.Provider == "Codex" ? "#3165CE" : "#008574";
+        var hintInk = s.UsedPercent >= 80 ? "#B64418" : s.UsedPercent >= 60 ? "#9A5B0A" : "#182D49";
+        string tokens = s.UsedTokens is long u && s.WindowTokens is long w and > 0 ? $"{Tokens(u)} / {Tokens(w)}" :
+            s.UsedTokens is long only ? $"{Tokens(only)} tokens" : "";
+        long age = Math.Max(0, now - s.Time);
+        return new
+        {
+            s.Title,
+            ProviderLabel = s.Provider,
+            Percent = $"{Num(s.UsedPercent)}%",
+            Tokens = tokens,
+            Fill = new GridLength(Math.Clamp(s.UsedPercent, 0, 100), GridUnitType.Star),
+            Empty = new GridLength(Math.Clamp(100 - s.UsedPercent, 0, 100), GridUnitType.Star),
+            Ink = ink,
+            Hint = s.CompactionHint,
+            HintInk = hintInk,
+            Free = $"{Num(Math.Max(0, 100 - s.UsedPercent))}% free",
+            Activity = working ? "Working" : "Idle",
+            Updated = age < 15 ? "just now" : $"{Duration(age)} ago",
+            Tooltip = $"{s.Provider} · {s.Title}\nObserved {Local(s.Time, "dd MMM yyyy HH:mm:ss")}\n" +
+                "Thresholds: <60% Healthy · 60–79% Consider /compact · ≥80% Compact recommended"
+        };
+    }
+
     void Render()
     {
         if (dashboard == null) return;
@@ -188,13 +223,16 @@ public partial class MainWindow : Window
         var rows = dashboard.Series.Select(g => new Trend(g, now, Hours)).ToArray();
         var codex = rows.Where(t => t.Current.Provider == "Codex").ToArray();
         var agy = rows.Where(t => t.Current.Provider == "Antigravity").ToArray();
+        var contexts = dashboard.Contexts ?? [];
         string Tip(Trend[] group)
         {
             var used = group.Where(t => !t.Expired && !t.Stale && !t.Current.Disabled)
                 .Max(t => t.Current.Used);
             return used == null ? "—" : $"{used:0.#}%";
         }
-        TrayChanged?.Invoke($"Peak used · Codex {Tip(codex)}  |  Antigravity {Tip(agy)}");
+        TrayChanged?.Invoke(contexts.Length > 0
+            ? $"Codex {Tip(codex)} | Agy {Tip(agy)} | Ctx {contexts.Max(c => c.UsedPercent):0.#}%"
+            : $"Peak used · Codex {Tip(codex)}  |  Antigravity {Tip(agy)}");
         if (!IsVisible) return;
         chart = rows.FirstOrDefault(t => t.Current.Id == selected)
             ?? rows.Where(t => !t.Stale && !t.Expired).OrderByDescending(t => t.Points.Length).FirstOrDefault()
@@ -212,6 +250,25 @@ public partial class MainWindow : Window
             : "Waiting for an interactive Antigravity session. For automatic updates, enable quota checks in Data sources.";
         CodexRows.ItemsSource = codex.Select(t => Row(t, now)).ToArray();
         AgyRows.ItemsSource = agy.Select(t => Row(t, now)).ToArray();
+        if (contexts.Length > 0)
+        {
+            ContextSummary.Text = $"{contexts.Length} active {(contexts.Length == 1 ? "session" : "sessions")}   ·   Peak {Num(contexts.Max(c => c.UsedPercent))}%";
+            ContextHeader.Visibility = ContextRows.Visibility = Visibility.Visible;
+            EmptyContext.Visibility = Visibility.Collapsed;
+            ContextRows.ItemsSource = contexts.Select(c => ContextRow(c, now)).ToArray();
+        }
+        else
+        {
+            ContextSummary.Text = "Interactive sessions   ·   3h window";
+            ContextHeader.Visibility = ContextRows.Visibility = Visibility.Collapsed;
+            ContextRows.ItemsSource = null;
+            EmptyContext.Visibility = Visibility.Visible;
+            string captureState;
+            try { captureState = integration.Status(); } catch { captureState = ""; }
+            EmptyContext.Text = captureState == "Off"
+                ? "No active interactive sessions in the last 3 hours. Enable Antigravity status-line capture in Data sources to track CLI context."
+                : "No active interactive Codex or Antigravity sessions in the last 3 hours. Spawned subagents and headless runs are excluded.";
+        }
         ChartTitle.Text = chart == null ? "Usage history" : $"{chart.Current.Provider}   /   {chart.Current.Name}";
         ShowPace();
         DrawChart();
@@ -361,7 +418,7 @@ public partial class MainWindow : Window
             };
             panel.Children.Add(background);
         }
-        Note($"Antigravity status line   ·   {state}   ·   {lastActive}\nThe CLI forwards available quota during normal interactive use. Changes apply to new sessions.");
+        Note($"Antigravity status line   ·   {state}   ·   {lastActive}\nThe CLI forwards available quota and active session context during normal interactive use. Changes apply to new sessions.");
         var toggle = new Button { Content = state == "Enabled" ? "Disable status-line capture" : "Enable status-line capture",
             IsEnabled = state is "Off" or "Enabled", Margin = new Thickness(0,0,0,18) };
         toggle.Click += (_, _) =>
