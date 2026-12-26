@@ -10,25 +10,29 @@ using System.Threading.Tasks;
 
 namespace Subscriptions;
 
-// Runs on the monitor's background worker. A single instance owns the persisted
-// cooldown, including while the dashboard is hidden or across app restarts.
+// Runs on the monitor's background worker. Polls once immediately at app start
+// and then every hour (or every 10 minutes for 1 hour when rebuilding missing
+// or >5-day-old history).
 public sealed class QuotaPolling
 {
-    public const int Interval = 600;
-    const int ActivityWindow = 900;
-    readonly string directory, config, clientHome;
+    public const int Interval = 3600;
+    public const int BootstrapInterval = 600;
+    public const int BootstrapDuration = 3600;
+    public const int RetryInterval = 300;
+    const int CrashCooldown = 60;
+    readonly string directory, config;
     readonly Func<CancellationToken, Task<string>> fetch;
     readonly object gate = new();
     public sealed record State(bool Enabled = false, long Attempt = 0, long Success = 0,
-        bool Paused = false, bool Failed = false);
+        bool Paused = false, bool Failed = false, long BootstrapUntil = 0);
     volatile State state = new();
+    bool startupChecked;
     public State Current => state;
     public bool Checking { get; private set; }
 
-    public QuotaPolling(string directory, string clientHome, Func<CancellationToken, Task<string>>? fetch = null)
+    public QuotaPolling(string directory, Func<CancellationToken, Task<string>>? fetch = null)
     {
         this.directory = directory;
-        this.clientHome = clientHome;
         this.fetch = fetch ?? ReadQuota;
         config = Path.Combine(directory, "quota-checks.json");
         try
@@ -52,40 +56,63 @@ public sealed class QuotaPolling
         lock (gate)
         {
             if (Checking) throw new InvalidOperationException("Check in progress. Try again in a moment.");
-            Save(state with { Enabled = enabled, Paused = false, Failed = false });
+            if (enabled) startupChecked = false;
+            Save(state with { Enabled = enabled, Paused = false, Failed = false, BootstrapUntil = enabled ? state.BootstrapUntil : 0 });
         }
     }
 
-    public static bool Due(State s, long now, bool visible, long activity, IEnumerable<Reading> latest)
+    public void ResetBootstrap()
     {
-        if (!s.Enabled || s.Paused || now - s.Attempt < Interval) return false;
-        if (s.Success == 0 || s.Failed || visible || activity >= now - ActivityWindow) return true;
-        // Catch up on a missed reset after sleep. Don't keep requesting a
-        // bucket that the provider stopped returning after its last reset.
-        return latest.Any(r => r.Provider == "Antigravity" && !r.Disabled &&
-            r.Reset > s.Success && r.Reset <= now);
+        lock (gate)
+        {
+            startupChecked = false;
+            if (!Checking) Save(state with { BootstrapUntil = 0, Failed = false });
+        }
     }
 
-    long Activity()
+    public static bool NeedsBootstrap(IEnumerable<Reading[]> series, long now)
     {
-        // These are timestamps only. Do not use the CLI log folder or the
-        // summaries database, which the quota command itself touches.
-        static long Modified(string path) => File.Exists(path)
-            ? new DateTimeOffset(File.GetLastWriteTimeUtc(path)).ToUnixTimeSeconds() : 0;
-        return Math.Max(Modified(Path.Combine(directory, "capture.active")),
-            Modified(Path.Combine(clientHome, "cache", "last_conversations.json")));
+        long cutoff = now - Collector.MaxAge;
+        var allAgy = series.Where(s => s.Length > 0 && s[0].Provider == "Antigravity")
+            .Select(s => s.Where(r => r.Time >= cutoff && r.Time <= now + 60).ToArray())
+            .Where(s => s.Length > 0).ToArray();
+        if (allAgy.Length == 0) return true;
+        var active = allAgy.Select(s => s.Where(r => !r.Disabled && r.Level != null).ToArray())
+            .Where(s => s.Length > 0).ToArray();
+        if (active.Length == 0) return false;
+        return !active.Any(s => s[^1].Time - s[0].Time >= Trend.MinForecastSpan);
     }
 
-    public async Task<List<Reading>> CheckAsync(long now, bool visible, IEnumerable<Reading> latest,
+    public static bool InBootstrap(State s, long now) =>
+        s.Enabled && !s.Paused && s.BootstrapUntil > 0 && (now < s.BootstrapUntil || s.Attempt < s.BootstrapUntil);
+
+    public static bool Due(State s, long now, bool startup, bool needsBootstrap)
+    {
+        if (!s.Enabled || s.Paused) return false;
+        if (s.Attempt > s.Success && !s.Failed && now - s.Attempt < CrashCooldown) return false;
+        if (startup || s.Attempt == 0) return true;
+        bool canStartBootstrap = needsBootstrap && (s.BootstrapUntil == 0 || now - s.BootstrapUntil >= Interval);
+        int wait = s.Failed ? RetryInterval
+            : (s.Attempt < s.BootstrapUntil || canStartBootstrap) ? BootstrapInterval
+            : Interval;
+        return now - s.Attempt >= wait;
+    }
+
+    public async Task<List<Reading>> CheckAsync(long now, IEnumerable<Reading[]> series,
         CancellationToken cancellation)
     {
         lock (gate)
         {
+            bool needsBootstrap = NeedsBootstrap(series, now);
             if (Checking || !state.Enabled || cancellation.IsCancellationRequested ||
-                !Due(state, now, visible, Activity(), latest)) return new();
-            // Persist the cooldown before starting a process. A crash must
-            // never cause a loop of retries on restart.
-            Save(state with { Attempt = now });
+                !Due(state, now, !startupChecked, needsBootstrap)) return new();
+            startupChecked = true;
+            long bootstrapUntil = state.BootstrapUntil;
+            if (needsBootstrap && (bootstrapUntil == 0 || now - bootstrapUntil >= Interval))
+                bootstrapUntil = now + BootstrapDuration;
+            // Persist the attempt before starting a process so a crash mid-flight
+            // never causes a tight retry loop on restart.
+            Save(state with { Attempt = now, BootstrapUntil = bootstrapUntil });
             Checking = true;
         }
         try

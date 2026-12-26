@@ -14,7 +14,7 @@ On Windows, install the .NET 8 SDK and clone or download this repository. Double
 
 Double-click **Start Subscriptions Monitor.cmd** or run `bin\SubscriptionsMonitor.exe`. A second launch brings the existing dashboard forward.
 
-- Click a quota row to view its usage history. The time selector changes the lookback for the chart and pace calculations across all rows.
+- Click a quota row to view its usage history. The time selector changes the chart lookback (`Last hour`, `Last 24 hours`, or `Last 48 hours`). Forecasts always use a 48-hour sliding window.
 - **Refresh local data** rescans local files. The local scan time is independent of the providers' observation times.
 - Close or minimize to hide the window. Click the tray icon to restore it. Right-click for **Open dashboard**, **Refresh local data** or **Exit**. The tooltip summarizes the highest recent usage for each provider.
 - Windows sign-in startup is opt-in. It registers the current executable with `--tray` in the current user's Run key.
@@ -30,17 +30,17 @@ The **Data sources** toggle manages only the monitor's `statusLine` entry in `%U
 
 **Background quota checks** are optional and independent of the status line. While enabled, the running monitor launches the installed `%LOCALAPPDATA%\agy\bin\agy.exe usage --json` without a visible console. This [quota command](https://antigravity.google/docs/cli/commands/usage/) contacts Google using your existing CLI sign-in. There is no prompt or fallback to a model command.
 
-- The monitor checks on first enablement, while the dashboard is open, during recent CLI activity and after known resets. The tray app uses timestamps of the local status-line marker and Antigravity's last-conversations cache to detect activity within 15 minutes. It skips idle checks and persists a 10-minute minimum interval between attempts across restarts.
+- While enabled, the monitor checks once immediately at application start and then once every hour (including while minimized to the tray). If no readings exist from the past 5 days (for example on first setup, after clearing history, or after discarding >5-day-old data), it makes a one-hour exception and checks every 10 minutes for 1 hour before returning to the normal hourly schedule.
 - Checks time out after 25 seconds. The monitor accepts successful quota responses only when they explicitly report zero model turns and zero token use. If a successful command returns ambiguous or nonzero counters, the monitor pauses automatic checks. Disabling checks in **Data sources** or exiting the app stops further background requests.
 - If both automatic sources are unavailable, choose **Data sources → Import Antigravity quota JSON** to read a saved `agy usage --json` report. The importer uses the file's last modified time as the observation time, so use the original, unedited export. It stores quota fields only.
 
 ## Reading the estimates
 
-- **pp/h** means percentage points per hour. A move from 42% used to 48% in one hour gives 6 pp/h. With six hours still available at the latest reading, the projected usage is 84% at reset. Count-based limits use units per hour.
-- **Measured pace** uses observations at least one minute apart. A flat reading shows zero measurable change, which can also happen when the provider rounds usage. **Sustainable now** divides the last reported remaining allowance by the time left now. The center mark on the meter represents that budget. The fill shows the measured pace up to twice the budget, and the label gives the ratio.
-- **Est. full** shows when the current pace would use up the allowance before reset. Forecasts assume the observed pace continues from the last reading, including over long weekly windows. Idle time, bursty work and rounded percentages can change the outcome substantially.
-- Estimates need at least 15 minutes of observations in a consistent window. A downward correction restarts the interval. Unknown reset times, insufficient data and no measurable change suppress the projection. After an hour without a new observation, the app marks the reading as last known and pauses projections. After a reset it waits for confirmation instead of displaying a guessed balance.
-- Local history is stored under `%LOCALAPPDATA%\SubscriptionsMonitor`. The dashboard retains up to 30 days of quota data at one observation per minute per bucket. While the dashboard is off, the Antigravity helper retains only the latest changed snapshot. The dashboard never copies chat text or raw status-line input into its history.
+- **pp/h** means percentage points per hour. Count-based limits use units per hour.
+- **Measured pace** reflects recent usage (`HOURLY PACE`) and decays smoothly during multi-hour idle stretches. **Sustainable now** divides the last reported remaining allowance by the time left now. The center mark on the meter represents that budget, and the fill shows measured pace up to twice that rate.
+- **Est. at reset** (`% used`, or units `left` for count-based limits) uses a **48-hour sliding window** and a two-state **Boost / Stale** model (`U_reset = U_now + r_avg * H + (r_now - r_avg) * tau * (1 - e^(-H / tau))`, `tau = 0.8h`) rather than pure linear extrapolation. Active bursts add short-term momentum without projecting peak sprint speed across an entire week, and idle gaps or window resets do not erase past usage.
+- **Est. full** solves the same Boost / Stale curve for when usage would reach 100% before reset.
+- Local history is stored under `%LOCALAPPDATA%\SubscriptionsMonitor` and retained for **5 days** at one observation per minute per bucket. Readings older than 5 days are discarded completely; until at least ~10 minutes of fresh data are collected, forecasts display **Need new data to calculate predictions**. While the dashboard is off, the Antigravity helper retains only the latest changed snapshot. The dashboard never copies chat text or raw status-line input into its history.
 
 ## Build, test and shortcuts
 

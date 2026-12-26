@@ -25,28 +25,71 @@ class Checks
         try
         {
             var time = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            var a = new Reading("Codex", "codex", 10080, time - 3600, time + 21600, 42);
-            var b = a with { Time = time, Used = 48 };
-            Trend Run(Reading last, long delta = 0) => new([a,last], time + delta, 1);
-            var t = Run(b);
-            Check(t.Rate == 6 && t.Projected == 84 && Math.Abs(t.Budget!.Value - 52d/6) < .001, "forecast and sustainable rate");
-            var later = Run(b, 1800);
-            Check(later.Budget > t.Budget && Math.Abs(later.Budget!.Value - 52d/5.5) < .001 &&
-                later.Projected == t.Projected, "budget advances with clock without inventing usage");
-            Check(Run(b,21600).Budget == null && Run(b,21600).Measured == null, "expired budget hidden");
-            var early = Run(b with { Time = time - 3000 });
-            Check(early.Measured == 36 && early.Projected == null, "early measured pace before projection");
-            Check(Run(b with {Used = 42}).Measured == 0, "flat usage explicitly measured as zero");
-            var full = Run(b with {Used = 71});
-            Check(full.Exhaustion == time + 3600 && full.Projected == 100, "early exhaustion");
-            Check(Run(b with {Reset = b.Reset + 3}).Rate == 6, "reset drift");
-            Check(Run(b with {Reset = b.Reset + 900}).Rate == null, "new cycle");
-            Check(Run(b with {Used = 40}).Rate == null, "correction");
-            Check(Run(b,4000).Projected == null && Run(b,21600).Expired, "stale and expired");
-            Check(Run(b with {Time = time - 3000}).Rate == null, "short interval");
-            Check(Run(b with {Used = 42}).Projected == null, "coarse values");
-            var count = new Trend([a with { Used = null, Remaining = 10 }, b with {Used = null, Remaining = 9}],time,1);
-            Check(count.Rate == 1 && count.Projected == 3, "count quota");
+            // 48-hour sliding window + Two-State Boost/Stale exponential forecast
+            var w0 = new Reading("Codex", "codex", 10080, time - 48 * 3600, time + 100 * 3600, 12);
+            var w1 = w0 with { Time = time - 3600, Used = 26 };
+            var w2 = w0 with { Time = time, Used = 28 };
+            var t48 = new Trend([w0, w1, w2], time, 48);
+            double rAvgExp = 16d / 48d;
+            double expectedProj = 28 + rAvgExp * 100 + (2d - rAvgExp) * Trend.Tau * (1 - Math.Exp(-100 / Trend.Tau));
+            Check(Math.Abs(t48.Rate!.Value - rAvgExp) < 1e-6 && Math.Abs(t48.Measured!.Value - 2d) < 1e-6 &&
+                Math.Abs(t48.Projected!.Value - expectedProj) < 1e-3 && t48.Projected < 70 &&
+                Math.Abs(t48.Budget!.Value - 72d / 100d) < 1e-6, "48h boost/stale forecast dampens burst");
+
+            // Flat/idle reading still predicts from 48h window without blanking out
+            var flat = new Trend([w0, w1, w1 with { Time = time }], time, 48);
+            double flatExpected = 26 + (14d / 48d) * 100 - (14d / 48d) * Trend.Tau * (1 - Math.Exp(-100 / Trend.Tau));
+            Check(flat.Measured == 0 && flat.Projected != null && Math.Abs(flat.Projected.Value - flatExpected) < 1e-2,
+                "idle phase keeps 48h prediction");
+
+            // Predictions remain available >1h after last reading (no 1h stale erasure) and H -> 0 converges to U_now
+            var idleLater = new Trend([w0, w1, w2], time + 4 * 3600, 48);
+            Check(!idleLater.Stale && idleLater.Projected != null && idleLater.Measured < 0.5 &&
+                idleLater.Budget > t48.Budget, "predictions persist past 1h idle and burst decays");
+            var nearReset = new Trend([w0, w1, w2], time + 100 * 3600 - 60, 48);
+            Check(nearReset.Projected != null && Math.Abs(nearReset.Projected.Value - 28) < 0.05,
+                "H -> 0 converges smoothly to U_now");
+            Check(new Trend([w0, w1, w2], time + 100 * 3600, 48) is { Expired: true, Budget: null, Measured: null, Projected: null },
+                "expired window hides metrics");
+
+            // Early exhaustion on heavy 5h sprint solved on exponential curve
+            var f0 = new Reading("Antigravity", "gemini-5h", 0, time - 3600, time + 2 * 3600, 30);
+            var f1 = f0 with { Time = time, Used = 65 };
+            var full = new Trend([f0, f1], time, 48);
+            Check(full.Projected == 100 && full.Exhaustion is long ex && ex > time && ex < time + 2 * 3600,
+                "early exhaustion solved on boost/stale curve");
+
+            // Reset inside 48h and minor downward backend dips do NOT erase past usage
+            var prevCycle = new Reading("Antigravity", "gemini-5h", 0, time - 5 * 3600, time - 3 * 3600, 10);
+            var prevCycleEnd = prevCycle with { Time = time - 3 * 3600 - 60, Used = 35 };
+            var nextCycle = new Reading("Antigravity", "gemini-5h", 0, time, time + 4 * 3600, 4);
+            var acrossReset = new Trend([prevCycle, prevCycleEnd, nextCycle], time, 48);
+            Check(acrossReset.Projected != null && acrossReset.Points.Length == 3 && !acrossReset.NeedsData,
+                "48h window retains past usage across cycle reset");
+            var dip1 = new Reading("Antigravity", "gemini-weekly", 0, time - 3600, time + 80 * 3600, 27.0);
+            var dip2 = dip1 with { Time = time - 1200, Used = 27.4 };
+            var dip3 = dip1 with { Time = time - 600, Used = 27.2 };
+            var dip4 = dip1 with { Time = time, Used = 27.5 };
+            var withDip = new Trend([dip1, dip2, dip3, dip4], time, 48);
+            Check(withDip.Projected != null && !withDip.NeedsData && withDip.Measured > 0,
+                "minor backend dips do not erase forecast");
+
+            // >5-day-old readings discarded completely -> Need new data to calculate predictions
+            var old5d = new Reading("Antigravity", "gemini-weekly", 0, time - Collector.MaxAge - 3600, time + 48 * 3600, 20);
+            var discarded = new Trend([old5d], time, 48);
+            Check(discarded.Stale && discarded.Projected == null && discarded.NeedsData &&
+                discarded.Status == Trend.NeedDataStatus, ">5-day readings discarded with need-data status");
+            var oneFresh = new Reading("Antigravity", "gemini-weekly", 0, time, time + 80 * 3600, 25);
+            var afterDiscard = new Trend([old5d, oneFresh], time, 48);
+            Check(afterDiscard.Projected == null && afterDiscard.NeedsData, "1 fresh reading after >5d discard needs new data");
+            var tenMin = new Trend([old5d, oneFresh with { Time = time - 600, Used = 24.8 }, oneFresh], time, 48);
+            Check(tenMin.Projected != null && !tenMin.NeedsData, "10 minutes of new data unlocks prediction");
+
+            // Count-based quota still works
+            var countA = new Reading("Antigravity", "custom", 10080, time - 3600, time + 6 * 3600, null, 10);
+            var countB = countA with { Time = time, Remaining = 9 };
+            var count = new Trend([countA, countB], time, 48);
+            Check(count.Measured == 1 && count.Projected is > 0 and < 9, "count quota forecast");
             var agy = Parse.Antigravity(Encoding.UTF8.GetBytes("""
                 {"Observed":"2026-02-02T12:00:00Z","Buckets":{"Gemini":{"Fraction":0.75},"ThirdParty":{"Remaining":0},"other":{}}}
                 """));
@@ -70,9 +113,17 @@ class Checks
                 var second = report[0] with { Time = time + 1250, Used = 2, Reset = time + 19200 };
                 reports.Import([second]);
                 var updated = reports.Refresh(time+1250);
-                var five = new Trend(updated.Series.Single(x => x[0].Key=="gemini-5h"), time+1250, 1);
-                Check(updated.Series.Length == 3 && five.Current.Used == 2 && !five.Expired && five.Points.Length == 1
-                    && five.Budget > 0 && five.Measured == null, "new five-hour window replaces expired data and retains other buckets");
+                var five = new Trend(updated.Series.Single(x => x[0].Key=="gemini-5h"), time+1250, 48);
+                Check(updated.Series.Length == 3 && five.Current.Used == 2 && !five.Expired && five.Points.Length == 2
+                    && five.Budget > 0 && five.Projected != null, "new five-hour window replaces expired data and retains 48h history");
+                // Collector completely discards >5-day-old readings and stale antigravity.json
+                var staleSnap = Path.Combine(root.FullName, "reports", "antigravity.json");
+                File.WriteAllText(staleSnap, JsonSerializer.Serialize(new {
+                    Observed = DateTimeOffset.FromUnixTimeSeconds(time - Collector.MaxAge - 3600),
+                    Buckets = new { g = new { Fraction = 0.5, Reset = time + 10000 } }
+                }));
+                var purged = reports.Refresh(time + Collector.MaxAge + 2000);
+                Check(purged.Series.Length == 0 && !File.Exists(staleSnap), "collector discards readings older than 5 days");
             }
             var settings = Path.Combine(root.FullName, "settings.json");
             File.WriteAllText(settings, "{ \"other\": 123 }\n");
@@ -130,28 +181,48 @@ class Checks
             !UsageReport.ConfirmsNoUsage(ok.Replace("\"usage\",\"data\"", "\"prompt\",\"data\"")), "missing or unrelated response");
         int calls = 0;
         string reply = ok;
-        QuotaPolling Make() => new(directory, directory, _ =>
+        QuotaPolling Make() => new(directory, _ =>
         {
             calls++;
             return System.Threading.Tasks.Task.FromResult(reply);
         });
         var p = Make();
-        int Tick(long at, bool visible = true) => p.CheckAsync(at,visible, [five], default).GetAwaiter().GetResult().Count;
-        Check(Tick(now)==0 && calls==0, "background checks opt in only");
+        int Tick(long at, Reading[][] series) => p.CheckAsync(at, series, default).GetAwaiter().GetResult().Count;
+        Reading[][] empty = [];
+        Check(Tick(now, empty) == 0 && calls == 0, "background checks opt in only");
         p.Enable(true);
-        Check(Tick(now,false)==1 && calls==1, "initial tray check");
+
+        // Cold-start / >5-day discarded history: immediate poll + every 10m for 1 hour, then hourly
+        var history = new System.Collections.Generic.List<Reading>();
+        int RunStep(long at)
+        {
+            var rows = p.CheckAsync(at, history.Count > 0 ? [history.ToArray()] : [], default).GetAwaiter().GetResult();
+            if (rows.Count > 0) history.Add(five with { Time = at });
+            return rows.Count;
+        }
+        Check(RunStep(now) == 1 && calls == 1, "immediate poll on startup/bootstrap");
+        Check(RunStep(now + 599) == 0 && calls == 1, "bootstrap respects 10m interval");
+        for (int m = 1; m <= 6; m++)
+            Check(RunStep(now + m * 600) == 1 && calls == 1 + m, $"bootstrap 10m check #{m}");
+        Check(RunStep(now + 4200) == 0 && calls == 7, "after 1h exception, switches to hourly (no 70m check)");
+        Check(RunStep(now + 7199) == 0 && calls == 7, "hourly interval holds until 60m after last check");
+        Check(RunStep(now + 7200) == 1 && calls == 8, "normal hourly poll fires after 1 hour");
+
+        // Fresh application startup with existing <5d history polls once immediately, then hourly
         p = Make();
-        Check(Tick(now+599)==0 && calls==1, "restart preserves cooldown");
-        Check(Tick(now+600,false)==0 && calls==1, "quiet while idle");
-        Check(QuotaPolling.Due(p.Current, now+600,false,now+500,[five]), "recent headless activity");
-        Check(Tick(now+1200,false)==1 && calls==2, "reset while in tray");
+        Check(RunStep(now + 7300) == 1 && calls == 9, "new app start polls once immediately with existing history");
+        Check(RunStep(now + 7900) == 0 && calls == 9, "no 10m bootstrap when <5d history already exists");
+        Check(RunStep(now + 10899) == 0 && calls == 9, "waits full hour after startup poll");
+        Check(RunStep(now + 10900) == 1 && calls == 10, "polls again after 1 hour");
+
+        // Zero-token safety pause persists across restarts
         reply = ok.Replace("\"num_turns\":0", "\"num_turns\":1");
-        Check(Tick(now+1800)==0 && p.Current.Paused && !p.Current.Enabled, "safety pause");
+        Check(RunStep(now + 14500) == 0 && p.Current.Paused && !p.Current.Enabled, "safety pause");
         p = Make();
-        Check(Tick(now+2400)==0 && p.Current.Paused && calls==3, "pause survives restart");
+        Check(RunStep(now + 18100) == 0 && p.Current.Paused && calls == 11, "pause survives restart");
         p.Enable(true);
         p.Enable(false);
-        Check(Tick(now+3000)==0 && calls==3,"disable persisted checks");
+        Check(RunStep(now + 21700) == 0 && calls == 11, "disable persisted checks");
     }
 
     // Optional real local preview. The normal tests above use only synthetic data.

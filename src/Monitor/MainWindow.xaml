@@ -30,8 +30,8 @@
           Background="Transparent">
          <Grid>
           <Grid.ColumnDefinitions>
-           <ColumnDefinition Width="1.18*"/><ColumnDefinition Width="1.58*"/>
-           <ColumnDefinition Width="0.97*"/><ColumnDefinition Width="1.27*"/><ColumnDefinition Width="1.15*"/>
+           <ColumnDefinition Width="1.15*"/><ColumnDefinition Width="1.48*"/>
+           <ColumnDefinition Width="0.92*"/><ColumnDefinition Width="1.52*"/><ColumnDefinition Width="1.08*"/>
           </Grid.ColumnDefinitions>
           <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
           <StackPanel Grid.Column="1" Margin="0,0,30,0" VerticalAlignment="Center">
@@ -52,7 +52,7 @@
           </StackPanel>
           <StackPanel Grid.Column="3" VerticalAlignment="Center">
            <TextBlock Text="{Binding Forecast}" Foreground="{Binding ForecastInk}" Style="{StaticResource Metric}"/>
-           <TextBlock Text="{Binding State}" Style="{StaticResource Note}" TextTrimming="CharacterEllipsis"/>
+           <TextBlock Text="{Binding State}" Style="{StaticResource Note}" TextTrimming="CharacterEllipsis" ToolTip="{Binding State}"/>
           </StackPanel>
           <StackPanel Grid.Column="4" VerticalAlignment="Center">
            <TextBlock Text="{Binding Countdown}" Style="{StaticResource Metric}"/>
@@ -106,8 +106,8 @@
     <TextBlock x:Name="Warning" Foreground="#A04416" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,8"/>
     <Grid Margin="18,0,18,8">
      <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="1.18*"/><ColumnDefinition Width="1.58*"/>
-      <ColumnDefinition Width="0.97*"/><ColumnDefinition Width="1.27*"/><ColumnDefinition Width="1.15*"/>
+      <ColumnDefinition Width="1.15*"/><ColumnDefinition Width="1.48*"/>
+      <ColumnDefinition Width="0.92*"/><ColumnDefinition Width="1.52*"/><ColumnDefinition Width="1.08*"/>
      </Grid.ColumnDefinitions>
      <TextBlock Style="{StaticResource Note}" Text="QUOTA WINDOW"/>
      <TextBlock Style="{StaticResource Note}" Grid.Column="1" Text="USAGE"/>
@@ -138,8 +138,8 @@
     <Border Style="{StaticResource Card}" Padding="18,12">
      <StackPanel>
       <DockPanel>
-       <ComboBox x:Name="Range" DockPanel.Dock="Right" Width="118" SelectedIndex="0" SelectionChanged="RangeChanged" Padding="7,4">
-        <ComboBoxItem Content="Last hour"/><ComboBoxItem Content="Last 24 hours"/>
+       <ComboBox x:Name="Range" DockPanel.Dock="Right" Width="132" SelectedIndex="2" SelectionChanged="RangeChanged" Padding="7,4">
+        <ComboBoxItem Content="Last hour"/><ComboBoxItem Content="Last 24 hours"/><ComboBoxItem Content="Last 48 hours"/>
        </ComboBox>
        <TextBlock x:Name="ChartTitle" Text="Usage history" Style="{StaticResource Heading}"/>
       </DockPanel>

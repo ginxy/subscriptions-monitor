@@ -15,6 +15,10 @@ public sealed record Reading(string Provider, string Key, int Minutes, long Time
         10080 => "Weekly", 1440 => "Daily", >0 when Minutes % 60 == 0 => $"{Minutes / 60} hours",
         >0 => $"{Minutes} min", _ => ""
     };
+    public double? WindowHours => Minutes > 0 ? Minutes / 60d :
+        Key.Contains("week", StringComparison.OrdinalIgnoreCase) ? 168d :
+        Key.Contains("5h", StringComparison.OrdinalIgnoreCase) ? 5d :
+        Key.Contains("day", StringComparison.OrdinalIgnoreCase) || Key.Contains("24h", StringComparison.OrdinalIgnoreCase) ? 24d : null;
     public string Name => (Provider,Key) switch
     {
         ("Codex","codex") => Window,
@@ -82,9 +86,13 @@ public static class Parse
 
 public sealed class Trend
 {
+    public const int ForecastWindow = 48 * 3600;
+    public const int MinForecastSpan = 540; // ~10m first bootstrap interval (with jitter tolerance)
+    public const double Tau = 0.8;          // Boost/stale state persistence time in hours
+    public const string NeedDataStatus = "Need new data to calculate predictions";
+
     public Reading Current { get; }
     public Reading[] Points { get; }
-    // A short observation is useful for the display but too noisy to project.
     public double? Measured { get; }
     public double? Rate { get; }
     public double? Budget { get; }
@@ -94,45 +102,202 @@ public sealed class Trend
     public string Status { get; }
     public bool Expired { get; }
     public bool Stale { get; }
+    public bool NeedsData => Status == NeedDataStatus;
+
+    static bool SameCycle(Reading a, Reading b) =>
+        a.Reset != null && b.Reset != null ? Math.Abs(a.Reset.Value - b.Reset.Value) <= 60 :
+        a.Reset == b.Reset && !(b.Level < a.Level - 5);
 
     public Trend(Reading[] sorted, long now, int hours)
     {
-        Current = sorted[^1];
+        long minTime = now - Collector.MaxAge;
+        var fresh = sorted.Where(r => r.Time >= minTime && r.Time <= now + 60).ToArray();
+        if (fresh.Length == 0)
+        {
+            Current = sorted[^1];
+            Points = [];
+            Expired = Current.Reset <= now;
+            Stale = true;
+            Status = NeedDataStatus;
+            return;
+        }
+
+        Current = fresh[^1];
         var c = Current;
         Expired = c.Reset <= now;
-        Stale = now - c.Time > 3600;
-        // Do not mix windows, switch units, or extrapolate across corrections.
-        var cycle = sorted.Reverse().TakeWhile(r => !r.Disabled && r.Level != null &&
-            (c.Used == null) == (r.Used == null) &&
-            (r.Reset == c.Reset || Math.Abs((r.Reset - c.Reset) ?? 999) <= 10) &&
-            r.Time >= c.Time - hours * 3600).Reverse().ToArray();
-        Points = cycle;
+        Stale = false;
+        var usable = fresh.Where(r => !r.Disabled && r.Level != null && (c.Used == null) == (r.Used == null)).ToArray();
+        Points = usable.Where(r => r.Time >= now - hours * 3600).ToArray();
+
         if (c.Disabled) { Status = "Disabled"; return; }
         if (Expired) { Status = "Awaiting new window"; return; }
-        if (c.Level == null) { Status = "No quota data"; return; }
-        if (Stale) { Status = "Last known value"; return; }
+        if (c.Level == null || usable.Length == 0) { Status = "No quota data"; return; }
+
         double left = c.Used.HasValue ? 100 - c.Used.Value : c.Remaining!.Value;
-        var untilReset = (c.Reset - c.Time) / 3600d;
-        // Remaining allowance comes from the last report. Time keeps passing
-        // between reports. Do not move the forecast's starting observation.
         if (c.Reset > now) Budget = left * 3600 / (c.Reset.Value - now);
-        if (left == 0) { Status = "Limit reached"; return; }
-        int start = 0;
-        for (int i = 1; i < cycle.Length; i++)
-            if (cycle[i].Level < cycle[i - 1].Level) start = i;
-        if (cycle.Length == 0) { Status = "Waiting for data"; return; }
-        Hours = (c.Time - cycle[start].Time) / 3600d;
-        if (Hours < 1d / 60) { Status = start > 0 ? "After correction" : "Need another reading"; return; }
-        var rate = (c.Level.Value - cycle[start].Level!.Value) / Hours;
-        Measured = rate;
-        if (rate <= 0) { Status = "No measurable change"; return; }
-        if (Hours < .25) { Status = "Early reading"; return; }
-        Rate = rate;
-        Status = Hours < .75 || (c.Provider == "Codex" && c.Level - cycle[start].Level < 2)
-            ? "Low confidence" : "Recent trend";
-        if (untilReset == null) { Status = "Reset unknown"; return; }
-        Projected = c.Used != null ? Math.Min(100, c.Used.Value + rate * untilReset.Value)
-            : Math.Max(0, left - rate * untilReset.Value);
-        if (left / rate < untilReset) Exhaustion = c.Time + (long)(left / rate * 3600);
+        if (left <= 0)
+        {
+            Projected = c.Used.HasValue ? 100 : 0;
+            Status = "Limit reached";
+            return;
+        }
+
+        // Contiguous suffix in the current reset cycle for short-term pace.
+        int cycleStart = usable.Length - 1;
+        while (cycleStart > 0 && SameCycle(usable[cycleStart - 1], usable[cycleStart])) cycleStart--;
+        var cycle = usable[cycleStart..];
+
+        long? anchorTime = null;
+        double anchorLevel = 0;
+        var recent = cycle.FirstOrDefault(p => c.Time - p.Time is >= 60 and <= 4500);
+        if (recent != null) { anchorTime = recent.Time; anchorLevel = recent.Level!.Value; }
+        else
+        {
+            var earlier = cycle.LastOrDefault(p => c.Time - p.Time > 4500);
+            if (earlier != null) { anchorTime = earlier.Time; anchorLevel = earlier.Level!.Value; }
+            else if (c.Used.HasValue && c.Reset.HasValue && c.WindowHours is double wh)
+            {
+                long open = c.Reset.Value - (long)(wh * 3600);
+                if (c.Time - open >= 60) { anchorTime = open; anchorLevel = 0; }
+            }
+        }
+
+        double gapHours = Math.Max(0, (now - c.Time) / 3600d);
+        double silent = Math.Max(0, gapHours - 1.25);
+        if (anchorTime.HasValue)
+        {
+            Hours = (c.Time - anchorTime.Value) / 3600d;
+            double rObs = Math.Max(0, (c.Level.Value - anchorLevel) / Hours);
+            Measured = rObs * Math.Exp(-silent / Tau);
+        }
+
+        long freshSpan = usable[^1].Time - usable[0].Time;
+        if (freshSpan < MinForecastSpan)
+        {
+            Status = NeedDataStatus;
+            return;
+        }
+
+        // Partition usable readings into contiguous same-cycle segments across the 48-hour sliding window.
+        var segments = new List<Reading[]>();
+        int segStart = 0;
+        for (int i = 1; i < usable.Length; i++)
+        {
+            if (!SameCycle(usable[i - 1], usable[i]))
+            {
+                segments.Add(usable[segStart..i]);
+                segStart = i;
+            }
+        }
+        segments.Add(usable[segStart..]);
+
+        long cutoff48 = now - ForecastWindow;
+        long effectiveNow = silent > 0 ? Math.Max(c.Time, now) : c.Time;
+        double used48 = 0;
+        long earliest48 = effectiveNow;
+        long prevEnd = cutoff48;
+
+        foreach (var seg in segments)
+        {
+            var s0 = seg[0];
+            var sk = seg[^1];
+            if (sk.Time <= cutoff48) { prevEnd = sk.Time; continue; }
+
+            if (c.Used.HasValue && sk.Reset.HasValue && sk.WindowHours is double wHrs)
+            {
+                long rawOpen = sk.Reset.Value - (long)(wHrs * 3600);
+                if (rawOpen >= cutoff48)
+                {
+                    long open = Math.Max(prevEnd, rawOpen);
+                    if (open < sk.Time && open <= s0.Time)
+                    {
+                        used48 += Math.Max(0, sk.Used!.Value);
+                        earliest48 = Math.Min(earliest48, open);
+                    }
+                    else
+                    {
+                        used48 += Math.Max(0, sk.Used!.Value - s0.Used!.Value);
+                        earliest48 = Math.Min(earliest48, s0.Time);
+                    }
+                }
+                else if (s0.Time <= cutoff48)
+                {
+                    var lp = seg.Last(r => r.Time <= cutoff48);
+                    var rp = seg.First(r => r.Time > cutoff48);
+                    double atCut = lp.Used!.Value + (rp.Used!.Value - lp.Used.Value) *
+                        (cutoff48 - lp.Time) / Math.Max(1d, rp.Time - lp.Time);
+                    used48 += Math.Max(0, sk.Used!.Value - atCut);
+                    earliest48 = Math.Min(earliest48, cutoff48);
+                }
+                else
+                {
+                    double obsDelta = Math.Max(0, sk.Used!.Value - s0.Used!.Value);
+                    double preSpan = Math.Max(1d, s0.Time - rawOpen);
+                    double preRate = Math.Max(0, s0.Used.Value) / preSpan;
+                    used48 += obsDelta + preRate * (s0.Time - cutoff48);
+                    earliest48 = Math.Min(earliest48, cutoff48);
+                }
+            }
+            else
+            {
+                if (s0.Time <= cutoff48)
+                {
+                    var lp = seg.Last(r => r.Time <= cutoff48);
+                    var rp = seg.First(r => r.Time > cutoff48);
+                    double atCut = lp.Level!.Value + (rp.Level!.Value - lp.Level.Value) *
+                        (cutoff48 - lp.Time) / Math.Max(1d, rp.Time - lp.Time);
+                    used48 += Math.Max(0, sk.Level!.Value - atCut);
+                    earliest48 = Math.Min(earliest48, cutoff48);
+                }
+                else
+                {
+                    used48 += Math.Max(0, sk.Level!.Value - s0.Level!.Value);
+                    earliest48 = Math.Min(earliest48, s0.Time);
+                }
+            }
+            prevEnd = sk.Time;
+        }
+
+        double span48 = Math.Clamp((effectiveNow - earliest48) / 3600d, 0, 48d);
+        if (span48 < 1d / 60)
+        {
+            used48 = segments.Sum(seg => Math.Max(0, seg[^1].Level!.Value - seg[0].Level!.Value));
+            span48 = Math.Max(1d / 60, (effectiveNow - usable[0].Time) / 3600d);
+        }
+
+        double winHours = c.WindowHours ?? 168d;
+        double priorHorizon = winHours >= 24 ? 24d : 1.2d;
+        double dutyPrior = winHours >= 24 ? 0.20 : 0.45;
+        double rawRate = span48 >= 1d / 60 ? used48 / span48 : (Measured ?? 0);
+        double k = Math.Max(0, priorHorizon - span48);
+        double rAvg = (span48 + k) > 0 ? (used48 + k * (dutyPrior * rawRate)) / (span48 + k) : 0;
+
+        if (Measured == null)
+        {
+            Measured = rAvg * Math.Exp(-silent / Tau);
+            Hours = span48;
+        }
+
+        double rNow = Measured.Value;
+        Rate = rAvg;
+        if (c.Reset == null) { Status = "Reset unknown"; return; }
+
+        double H = Math.Max(0, (c.Reset.Value - now) / 3600d);
+        double Burn(double h) => Math.Max(0, rAvg * h + (rNow - rAvg) * Tau * (1 - Math.Exp(-h / Tau)));
+        double expected = Burn(H);
+        Projected = c.Used != null ? Math.Clamp(c.Used.Value + expected, c.Used.Value, 100)
+            : Math.Clamp(left - expected, 0, left);
+
+        if (expected > left && left > 0)
+        {
+            double lo = 0, hi = H;
+            for (int i = 0; i < 32; i++)
+            {
+                double mid = (lo + hi) * 0.5;
+                if (Burn(mid) >= left) hi = mid; else lo = mid;
+            }
+            Exhaustion = now + (long)Math.Round(hi * 3600);
+        }
+        Status = freshSpan < 3600 ? "Bootstrap trend" : "48h forecast";
     }
 }

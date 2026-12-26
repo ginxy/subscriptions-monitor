@@ -12,6 +12,7 @@ public sealed record Dashboard(Reading[][] Series, string Warning);
 
 public sealed class Collector : IDisposable
 {
+    public const int MaxAge = 5 * 86400;
     readonly string dataDir, sessions;
     readonly ConcurrentQueue<string> pending = new();
     readonly ConcurrentQueue<Reading> reports = new();
@@ -75,7 +76,7 @@ public sealed class Collector : IDisposable
             earliest = now + 1;
             dirty = true;
         }
-        long cutoff = Math.Max(earliest, now - 30 * 86400);
+        long cutoff = Math.Max(earliest, now - MaxAge);
         var incoming = new List<Reading>();
         while (reports.TryDequeue(out var report)) incoming.Add(report);
         var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -113,7 +114,12 @@ public sealed class Collector : IDisposable
         {
             string path = Path.Combine(dataDir, "antigravity.json");
             if (File.Exists(path) && new FileInfo(path).Length < 65536)
-                incoming.AddRange(Parse.Antigravity(File.ReadAllBytes(path)));
+            {
+                var parsed = Parse.Antigravity(File.ReadAllBytes(path));
+                if (parsed.Count > 0 && parsed.All(r => r.Time < cutoff))
+                    try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                else incoming.AddRange(parsed);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         { warning = "Cannot read the latest Antigravity snapshot."; }
