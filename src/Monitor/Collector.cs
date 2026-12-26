@@ -14,6 +14,7 @@ public sealed class Collector : IDisposable
 {
     readonly string dataDir, sessions;
     readonly ConcurrentQueue<string> pending = new();
+    readonly ConcurrentQueue<Reading> reports = new();
     readonly Dictionary<string, long> offsets = new(StringComparer.OrdinalIgnoreCase);
     readonly List<Reading> samples = new();
     readonly string history;
@@ -47,6 +48,11 @@ public sealed class Collector : IDisposable
 
     record History(long Since, Reading[] Values);
 
+    public void Import(IEnumerable<Reading> readings)
+    {
+        foreach (var r in readings) reports.Enqueue(r);
+    }
+
     void Watch()
     {
         if (watcher != null || !Directory.Exists(sessions)) return;
@@ -71,6 +77,7 @@ public sealed class Collector : IDisposable
         }
         long cutoff = Math.Max(earliest, now - 30 * 86400);
         var incoming = new List<Reading>();
+        while (reports.TryDequeue(out var report)) incoming.Add(report);
         var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         while (pending.TryDequeue(out var file))
         {
@@ -137,12 +144,14 @@ public sealed class Collector : IDisposable
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { warning = "History could not be saved."; }
         }
-        var latest = samples.GroupBy(s => (s.Provider, Key: s.Provider == "Codex" ? s.Key : "all"))
+        var latest = samples.Where(s => s.Provider == "Codex").GroupBy(s => s.Key)
             .ToDictionary(g => g.Key, g => g.Max(s => s.Time));
         var result = samples.GroupBy(s => s.Id).Select(g => g.ToArray()).Where(series =>
         {
             var last = series[^1];
-            return last.Time == latest[(last.Provider, last.Provider == "Codex" ? last.Key : "all")];
+            // An Antigravity report may omit a group. Keep its own observation
+            // time instead of making that group disappear or look freshly read.
+            return last.Provider == "Antigravity" || last.Time == latest[last.Key];
         }).OrderBy(g => g[0].Provider == "Codex" ? 0 : 1).ThenBy(g => g[0].Name).ToArray();
         var status = new Dashboard(result, warning);
         warning = "";

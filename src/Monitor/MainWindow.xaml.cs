@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -25,6 +26,8 @@ public partial class MainWindow : Window
     readonly Integration integration = new(Path.Combine(Home, ".gemini", "antigravity-cli", "settings.json"),
         Path.Combine(AppContext.BaseDirectory, "capture", "QuotaCapture.exe"));
     readonly DispatcherTimer timer = new();
+    readonly CancellationTokenSource lifetime = new();
+    readonly QuotaPolling? polling;
     Collector? collector;
     bool busy, stopping, clearPending;
     Dashboard? dashboard;
@@ -33,9 +36,15 @@ public partial class MainWindow : Window
     int Hours => Range.SelectedIndex == 0 ? 1 : 24;
     public event Action<string>? TrayChanged;
 
-    public MainWindow()
+    public MainWindow() : this(null) { }
+
+    public MainWindow(Collector? source)
     {
+        collector = source;
+        // Test/preview collectors must never inherit the user's live opt-in.
+        if (source == null) polling = new QuotaPolling(Data, Path.Combine(Home, ".gemini", "antigravity-cli"));
         InitializeComponent();
+        ShowSourceMode();
         Closing += (_, e) => { if (!stopping && !Dispatcher.HasShutdownStarted) { e.Cancel = true; Hide(); } };
         StateChanged += (_, _) => { if (WindowState == WindowState.Minimized) Hide(); };
         IsVisibleChanged += (_, _) => timer.Interval = TimeSpan.FromSeconds(IsVisible ? 8 : 25);
@@ -48,13 +57,14 @@ public partial class MainWindow : Window
         timer.Interval = TimeSpan.FromSeconds(IsVisible ? 8 : 25);
         timer.Tick += (_, _) => Refresh(false);
         timer.Start();
-        Refresh(true);
+        Refresh(false);
     }
 
     public void Stop()
     {
         stopping = true;
         timer.Stop();
+        lifetime.Cancel();
         collector?.Dispose();
     }
 
@@ -66,15 +76,24 @@ public partial class MainWindow : Window
         busy = true;
         RefreshButton.IsEnabled = false;
         bool clear = clearPending;
+        bool visible = IsVisible;
         clearPending = false;
         try
         {
-            dashboard = await Task.Run(() =>
+            dashboard = await Task.Run(async () =>
             {
                 collector ??= new Collector(Data, Sessions);
-                return collector.Refresh(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), force, clear);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var local = collector.Refresh(now, force, clear);
+                // The explicit local refresh and clear actions never start agy.
+                if (force || clear || polling == null) return local;
+                var report = await polling.CheckAsync(now, visible, local.Series.Select(s => s[^1]), lifetime.Token);
+                if (report.Count == 0) return local;
+                collector.Import(report);
+                return collector.Refresh(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             });
             if (stopping) return;
+            ShowSourceMode();
             Scanned.Text = $"Local scan  {DateTime.Now:HH:mm:ss}";
             SetWarning(dashboard.Warning);
             Render();
@@ -90,6 +109,18 @@ public partial class MainWindow : Window
             RefreshButton.IsEnabled = true;
             if (clearPending) Refresh(true);
         }
+    }
+
+    void ShowSourceMode()
+    {
+        SourceMode.Text = polling?.Current switch
+        {
+            { Paused: true } => "Quota checks paused   ·   See Data sources",
+            { Enabled: true, Failed: true } => "Antigravity check failed   ·   Retrying later",
+            { Enabled: true, Success: > 0 } s => $"Antigravity quota checked {Local(s.Success, "HH:mm")}   ·   0 tokens",
+            { Enabled: true } => "Antigravity quota checks on   ·   No prompts",
+            _ => "Local readings only   ·   No model requests"
+        };
     }
 
     void SetWarning(string message)
@@ -109,11 +140,13 @@ public partial class MainWindow : Window
     };
     static string Num(double value) => value is > 0 and < .01 ? "<0.01" : value.ToString("0.##");
     static string Rate(double? value, bool percent) => value == null ? "—" :
-        $"{Num(value.Value)} {(percent ? "pp" : "units")}/h";
+        $"{(value is > 0 and < .001 ? "<0.001" : value.Value.ToString("0.###"))} {(percent ? "pp" : "units")}/h";
     static string AsOf(Trend[] rows, long now)
     {
         if (rows.Length == 0) return "Waiting for local quota readings";
         long time = rows.Max(t => t.Current.Time);
+        if (rows.Any(t => t.Current.Time != time))
+            return $"Latest {Local(time)}   ·   Hover a row for its observation time";
         return $"{(now - time > 3600 ? "Last known" : "Observed")}   {Local(time)}   ·   {Duration(now - time)} ago";
     }
 
@@ -135,13 +168,13 @@ public partial class MainWindow : Window
             Empty = new GridLength(Math.Clamp(100 - (c.Used ?? 0), 0, 100), GridUnitType.Star),
             Bar = valid && pct ? Visibility.Visible : Visibility.Collapsed,
             Ink = ink,
-            Pace = Rate(t.Rate, pct),
+            Pace = Rate(t.Measured, pct),
             Span = t.Hours > 0 ? $"over {Duration((long)(t.Hours * 3600))}" : "",
             Forecast = t.Projected is double projection ? Num(projection) + (pct ? "% used" : " left") : "—",
             ForecastInk = t.Exhaustion != null ? "#B64418" : "#182D49",
             State = t.Exhaustion is long limit ? $"Est. full {Local(limit, "dd MMM HH:mm")}" : t.Status,
             Countdown = t.Expired ? "Reset passed" : c.Reset is long time ? Duration(time - now) : "—",
-            Date = c.Reset is long reset ? Local(reset) : "Not reported"
+            Date = c.Reset is long reset ? (t.Expired ? Duration(now - reset) + " ago" : Local(reset)) : "Not reported"
         };
     }
 
@@ -166,13 +199,48 @@ public partial class MainWindow : Window
         selected = chart?.Current.Id;
         CodexTime.Text = AsOf(codex, now);
         AgyTime.Text = AsOf(agy, now);
+        bool waiting = agy.Length == 0 || agy.Any(t => t.Expired || t.Stale);
+        AgyHint.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
+        AgyHint.Text = polling?.Current.Enabled == true
+            ? "Waiting for the next quota check. The app checks at most once every 10 minutes."
+            : "Waiting for an interactive Antigravity session. For headless jobs, enable quota checks in Data sources.";
         CodexRows.ItemsSource = codex.Select(t => Row(t, now)).ToArray();
         AgyRows.ItemsSource = agy.Select(t => Row(t, now)).ToArray();
         ChartTitle.Text = chart == null ? "Usage history" : $"{chart.Current.Provider}   /   {chart.Current.Name}";
-        Sustainable.Text = chart?.Budget is double pace
-            ? $"Sustainable pace   {Rate(pace, chart.Current.Used != null)}" : "Sustainable pace   —";
-        Detail.Text = chart == null ? "" : $"{chart.Status}   ·   {chart.Points.Length} readings   ·   pp = percentage points";
+        ShowPace();
         DrawChart();
+    }
+
+    void ShowPace()
+    {
+        PaceMeter.Visibility = Visibility.Hidden;
+        Actual.Text = Sustainable.Text = Comparison.Text = Detail.Text = "";
+        if (chart == null) return;
+        var c = chart.Current;
+        bool percent = c.Used != null;
+        var count = chart.Points.Length;
+        Detail.Text = $"{count} {(count == 1 ? "reading" : "readings")}   ·   {Local(c.Time, "HH:mm")} latest";
+        if (chart.Expired || chart.Stale || c.Disabled || c.Level == null)
+        {
+            Actual.Text = chart.Status;
+            Sustainable.Text = chart.Expired ? "Pace restarts with the next window." : "Waiting for a current balance.";
+            return;
+        }
+        Actual.Text = chart.Measured.HasValue ? $"Measured   {Rate(chart.Measured, percent)}" : "Waiting for measured pace";
+        Sustainable.Text = chart.Budget.HasValue ? $"Sustainable now   {Rate(chart.Budget, percent)}"
+            : "Sustainable pace needs a reset time.";
+        Comparison.Text = chart.Status;
+        if (chart.Measured is not double actual || chart.Budget is not > 0) return;
+        double ratio = actual / chart.Budget.Value;
+        double fill = Math.Clamp(ratio / 2, 0, 1);
+        PaceFill.Width = new GridLength(fill, GridUnitType.Star);
+        PaceRest.Width = new GridLength(1 - fill, GridUnitType.Star);
+        PaceColor.Background = ratio > 1 ? Brushes.Chocolate : Brushes.Teal;
+        PaceMeter.Visibility = Visibility.Visible;
+        Comparison.Text = ratio == 0 ? "No measurable change" :
+            $"{ratio:0.##}× sustainable pace" + (chart.Hours < .25 ? " · early" : "");
+        Detail.Text = $"Over {Duration((long)(chart.Hours * 3600))}   ·   {count} readings" +
+            (percent ? "   ·   pp = percentage points" : "");
     }
 
     void ChooseRow(object sender, RoutedEventArgs e)
@@ -189,7 +257,8 @@ public partial class MainWindow : Window
         Plot.Children.Clear();
         EmptyChart.Visibility = Visibility.Visible;
         EmptyChart.Text = chart == null ? "Waiting for local readings" :
-            chart.Expired ? "Reset passed. Waiting for the next reading." : "History appears after the next distinct reading.";
+            chart.Expired ? $"Reset at {Local(chart.Current.Reset!.Value)}. No reading yet for the new window." :
+            chart.Points.Length == 0 ? chart.Status : $"First reading at {Local(chart.Current.Time, "HH:mm")}. The chart needs another reading in this window.";
         if (chart == null || chart.Points.Length < 2 || chart.Expired || Plot.ActualWidth < 200) return;
         EmptyChart.Visibility = Visibility.Collapsed;
         var points = chart.Points;
@@ -251,8 +320,31 @@ public partial class MainWindow : Window
         try { state = integration.Status(); } catch { state = "Settings unavailable"; }
         var marker = Path.Combine(Data, "capture.active");
         var lastActive = File.Exists(marker) ? $"Last active {File.GetLastWriteTime(marker):dd MMM HH:mm}" : "Waiting for first session";
-        Note($"Antigravity   ·   {state}   ·   {lastActive}\nThe CLI forwards available quota during normal interactive use. Changes apply to new sessions. Existing readings remain visible after disabling.");
-        var toggle = new Button { Content = state == "Enabled" ? "Disable Antigravity capture" : "Enable Antigravity capture",
+        if (polling != null)
+        {
+            var s = polling.Current;
+            Note("Antigravity background checks   ·   " + (s.Paused ? "Paused" : s.Enabled ? "On" : "Off") +
+                "\nRuns agy usage --json to ask Google for quota. Checks at most once every 10 minutes while viewing, during recent CLI activity or after a reset. No prompts." +
+                (s.Success > 0 ? $"\nLast verified check {Local(s.Success)}   ·   0 turns, 0 tokens." : "") +
+                (s.Paused ? "\nCould not verify zero usage. Automatic checks have stopped." :
+                    s.Failed ? "\nCheck failed. Verify your CLI installation and sign-in." : ""));
+            var background = new Button { Content = s.Enabled ? "Disable background quota checks" : "Enable background quota checks",
+                Margin = new Thickness(0,0,0,15) };
+            background.Click += (_, _) =>
+            {
+                try
+                {
+                    polling.Enable(!s.Enabled);
+                    ShowSourceMode();
+                    dialog.Close();
+                    Refresh(false);
+                }
+                catch (Exception ex) { MessageBox.Show(dialog, ex.Message, Title); }
+            };
+            panel.Children.Add(background);
+        }
+        Note($"Antigravity status line   ·   {state}   ·   {lastActive}\nThe CLI forwards available quota during normal interactive use. Changes apply to new sessions.");
+        var toggle = new Button { Content = state == "Enabled" ? "Disable status-line capture" : "Enable status-line capture",
             IsEnabled = state is "Off" or "Enabled", Margin = new Thickness(0,0,0,18) };
         toggle.Click += (_, _) =>
         {
@@ -260,6 +352,30 @@ public partial class MainWindow : Window
             catch (Exception ex) { MessageBox.Show(dialog, ex.Message, Title); }
         };
         panel.Children.Add(toggle);
+        var import = new Button { Content = "Import Antigravity quota JSON…", Margin = new Thickness(0,0,0,14) };
+        import.Click += (_, _) =>
+        {
+            var picker = new OpenFileDialog { Title = "Select an existing agy usage --json report", Filter = "Quota report (*.json)|*.json" };
+            if (picker.ShowDialog(dialog) != true) return;
+            try
+            {
+                var file = new FileInfo(picker.FileName);
+                var stamp = new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeSeconds();
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                if (file.Length > 1024 * 1024 || stamp > now + 60 || stamp < now - 30 * 86400)
+                    throw new InvalidDataException();
+                var readings = UsageReport.Read(File.ReadAllText(file.FullName), stamp);
+                if (readings.Count == 0 || collector == null) throw new InvalidDataException();
+                collector.Import(readings);
+                Refresh(false);
+                dialog.Close();
+            }
+            catch (Exception)
+            {
+                MessageBox.Show(dialog, "Select an agy usage --json report under 1 MB from the past 30 days.", Title);
+            }
+        };
+        panel.Children.Add(import);
         Note("One account per provider. Clear history when switching accounts. Forecasts use the selected time range and pause after an hour without a new reading.");
         Note($"Local quota history   ·   30 days\n{Data}");
         var clear = new Button { Content = "Clear usage history" };

@@ -84,6 +84,8 @@ public sealed class Trend
 {
     public Reading Current { get; }
     public Reading[] Points { get; }
+    // A short observation is useful for the display but too noisy to project.
+    public double? Measured { get; }
     public double? Rate { get; }
     public double? Budget { get; }
     public double? Projected { get; }
@@ -111,16 +113,20 @@ public sealed class Trend
         if (Stale) { Status = "Last known value"; return; }
         double left = c.Used.HasValue ? 100 - c.Used.Value : c.Remaining!.Value;
         var untilReset = (c.Reset - c.Time) / 3600d;
-        if (untilReset > 0) Budget = left / untilReset;
+        // Remaining allowance comes from the last report. Time keeps passing
+        // between reports. Do not move the forecast's starting observation.
+        if (c.Reset > now) Budget = left * 3600 / (c.Reset.Value - now);
         if (left == 0) { Status = "Limit reached"; return; }
         int start = 0;
         for (int i = 1; i < cycle.Length; i++)
             if (cycle[i].Level < cycle[i - 1].Level) start = i;
         if (cycle.Length == 0) { Status = "Waiting for data"; return; }
         Hours = (c.Time - cycle[start].Time) / 3600d;
-        if (Hours < .25) { Status = start > 0 ? "After correction" : "Collecting data"; return; }
+        if (Hours < 1d / 60) { Status = start > 0 ? "After correction" : "Need another reading"; return; }
         var rate = (c.Level.Value - cycle[start].Level!.Value) / Hours;
+        Measured = rate;
         if (rate <= 0) { Status = "No measurable change"; return; }
+        if (Hours < .25) { Status = "Early reading"; return; }
         Rate = rate;
         Status = Hours < .75 || (c.Provider == "Codex" && c.Level - cycle[start].Level < 2)
             ? "Low confidence" : "Recent trend";

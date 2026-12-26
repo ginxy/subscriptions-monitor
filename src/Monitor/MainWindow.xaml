@@ -89,7 +89,7 @@
      </Border>
      <StackPanel>
       <TextBlock Text="Subscription usage" FontWeight="SemiBold" FontSize="22"/>
-      <TextBlock Text="Local readings only   ·   No model requests" Style="{StaticResource Note}"/>
+      <TextBlock x:Name="SourceMode" Text="Local readings only   ·   No model requests" Style="{StaticResource Note}"/>
      </StackPanel>
     </StackPanel>
    </DockPanel>
@@ -131,6 +131,8 @@
        <TextBlock x:Name="AgyTime" Style="{StaticResource Note}" HorizontalAlignment="Right"/>
       </DockPanel>
       <ItemsControl x:Name="AgyRows" ItemTemplate="{StaticResource Row}"/>
+      <TextBlock x:Name="AgyHint" Visibility="Collapsed" Foreground="#94511D" TextWrapping="Wrap"
+         Margin="18,5,18,2" FontSize="12"/>
      </StackPanel>
     </Border>
     <Border Style="{StaticResource Card}" Padding="18,12">
@@ -145,10 +147,29 @@
        <Canvas x:Name="Plot" SizeChanged="ResizePlot" ClipToBounds="True"/>
        <TextBlock x:Name="EmptyChart" HorizontalAlignment="Center" Style="{StaticResource Note}" Text="Waiting for readings"/>
       </Grid>
-      <DockPanel>
-       <TextBlock x:Name="Sustainable" FontWeight="SemiBold"/>
-       <TextBlock x:Name="Detail" HorizontalAlignment="Right" Style="{StaticResource Note}"/>
-      </DockPanel>
+      <Grid>
+       <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+       </Grid.ColumnDefinitions>
+       <StackPanel>
+        <TextBlock x:Name="Actual" FontWeight="SemiBold"/>
+        <TextBlock x:Name="Sustainable" Style="{StaticResource Note}"/>
+       </StackPanel>
+       <Grid Grid.Column="1" Margin="28,0" x:Name="PaceMeter" Height="18"
+         ToolTip="The center mark is the pace that would use your remaining quota by reset. The fill shows measured pace, up to twice that rate.">
+        <Border Height="7" Background="#E1EAF2" CornerRadius="3">
+         <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition x:Name="PaceFill"/><ColumnDefinition x:Name="PaceRest"/></Grid.ColumnDefinitions>
+          <Border x:Name="PaceColor" CornerRadius="3" Background="#008574"/>
+         </Grid>
+        </Border>
+        <Rectangle HorizontalAlignment="Center" Fill="#334D6B" Width="2"/>
+       </Grid>
+       <StackPanel Grid.Column="2" HorizontalAlignment="Right">
+        <TextBlock x:Name="Comparison" HorizontalAlignment="Right" FontWeight="SemiBold"/>
+        <TextBlock x:Name="Detail" HorizontalAlignment="Right" Style="{StaticResource Note}"/>
+       </StackPanel>
+      </Grid>
      </StackPanel>
     </Border>
    </StackPanel>

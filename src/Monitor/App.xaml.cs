@@ -20,6 +20,8 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        // An embedded preview supplies its own window and collector.
+        if (MainWindow != null) return;
         bool hidden = e.Args.Contains("--tray");
         activate = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\GlobalSubscriptionsMonitor.Show");
         instance = new Mutex(true, @"Local\GlobalSubscriptionsMonitor.App", out bool owned);

@@ -30,6 +30,13 @@ class Checks
             Trend Run(Reading last, long delta = 0) => new([a,last], time + delta, 1);
             var t = Run(b);
             Check(t.Rate == 6 && t.Projected == 84 && Math.Abs(t.Budget!.Value - 52d/6) < .001, "forecast and sustainable rate");
+            var later = Run(b, 1800);
+            Check(later.Budget > t.Budget && Math.Abs(later.Budget!.Value - 52d/5.5) < .001 &&
+                later.Projected == t.Projected, "budget advances with clock without inventing usage");
+            Check(Run(b,21600).Budget == null && Run(b,21600).Measured == null, "expired budget hidden");
+            var early = Run(b with { Time = time - 3000 });
+            Check(early.Measured == 36 && early.Projected == null, "early measured pace before projection");
+            Check(Run(b with {Used = 42}).Measured == 0, "flat usage explicitly measured as zero");
             var full = Run(b with {Used = 71});
             Check(full.Exhaustion == time + 3600 && full.Projected == 100, "early exhaustion");
             Check(Run(b with {Reset = b.Reset + 3}).Rate == 6, "reset drift");
@@ -44,6 +51,29 @@ class Checks
                 {"Observed":"2026-02-02T12:00:00Z","Buckets":{"Gemini":{"Fraction":0.75},"ThirdParty":{"Remaining":0},"other":{}}}
                 """));
             Check(agy.Count == 3 && agy[0].Used == 25 && agy[1].Remaining == 0 && agy[2].Level == null, "Antigravity balances");
+            var report = UsageReport.Read("""
+              {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+                {"name":"Gemini Models","buckets":[{"bucket_id":"gemini-5h","remaining_fraction":0.75,"reset_in_seconds":1200},
+                {"name":"Weekly Limit Remaining","remaining_fraction":1}]},
+                {"name":"Claude and GPT models","buckets":[{"name":"Five Hour Limit Remaining","remaining_amount":0}]}
+              ]}}}
+              """, time);
+            Check(report.Count == 3 && report[0].Key == "gemini-5h" && report[0].Used == 25 && report[0].Reset == time+1200
+                  && report[1].Key == "gemini-weekly" && report[2].Key == "3p-5h", "local usage report import");
+            Check(UsageReport.Read("""{"status":"SUCCESS","usage":{"total_tokens":123}}""",time).Count == 0,
+                "ignore unrelated model usage");
+            PollingChecks(root.CreateSubdirectory("polling").FullName, time, report[0]);
+            using (var reports = new Collector(root.CreateSubdirectory("reports").FullName,root.FullName))
+            {
+                reports.Import(report);
+                Check(reports.Refresh(time+1201).Series.Length == 3,"initial report");
+                var second = report[0] with { Time = time + 1250, Used = 2, Reset = time + 19200 };
+                reports.Import([second]);
+                var updated = reports.Refresh(time+1250);
+                var five = new Trend(updated.Series.Single(x => x[0].Key=="gemini-5h"), time+1250, 1);
+                Check(updated.Series.Length == 3 && five.Current.Used == 2 && !five.Expired && five.Points.Length == 1
+                    && five.Budget > 0 && five.Measured == null, "new five-hour window replaces expired data and retains other buckets");
+            }
             var settings = Path.Combine(root.FullName, "settings.json");
             File.WriteAllText(settings, "{ \"other\": 123 }\n");
             var integration = new Integration(settings, Environment.ProcessPath!);
@@ -80,17 +110,59 @@ class Checks
                 File.WriteAllText(file,Event(time+3,23)+"\n");
                 Check(collector.Refresh(time+5,true).Series.All(g=>g.Length==1),"rotation");
             }
-            if (args.Contains("--preview")) Preview();
+            if (args.Contains("--preview")) Preview(root.CreateSubdirectory("preview").FullName);
         }
         finally { root.Delete(true); }
     }
 
+    static void PollingChecks(string directory, long now, Reading five)
+    {
+        const string ok = """
+            {"status":"SUCCESS","num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},
+             "command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[
+              {"id":"gemini-5h","window":"5h","remaining_fraction":0.75,"reset_time":"2027-01-01T00:00:00Z"}]}]}}}
+            """;
+        Check(UsageReport.ConfirmsNoUsage(ok), "quota-only response");
+        foreach (var key in new[] { "input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens", "num_turns" })
+            Check(!UsageReport.ConfirmsNoUsage(ok.Replace($"\"{key}\":0", $"\"{key}\":1")), "reject nonzero " + key);
+        Check(!UsageReport.ConfirmsNoUsage(ok.Replace("total_tokens","missing")) &&
+            !UsageReport.ConfirmsNoUsage("bad json") &&
+            !UsageReport.ConfirmsNoUsage(ok.Replace("\"usage\",\"data\"", "\"prompt\",\"data\"")), "missing or unrelated response");
+        int calls = 0;
+        string reply = ok;
+        QuotaPolling Make() => new(directory, directory, _ =>
+        {
+            calls++;
+            return System.Threading.Tasks.Task.FromResult(reply);
+        });
+        var p = Make();
+        int Tick(long at, bool visible = true) => p.CheckAsync(at,visible, [five], default).GetAwaiter().GetResult().Count;
+        Check(Tick(now)==0 && calls==0, "background checks opt in only");
+        p.Enable(true);
+        Check(Tick(now,false)==1 && calls==1, "initial tray check");
+        p = Make();
+        Check(Tick(now+599)==0 && calls==1, "restart preserves cooldown");
+        Check(Tick(now+600,false)==0 && calls==1, "quiet while idle");
+        Check(QuotaPolling.Due(p.Current, now+600,false,now+500,[five]), "recent headless activity");
+        Check(Tick(now+1200,false)==1 && calls==2, "reset while in tray");
+        reply = ok.Replace("\"num_turns\":0", "\"num_turns\":1");
+        Check(Tick(now+1800)==0 && p.Current.Paused && !p.Current.Enabled, "safety pause");
+        p = Make();
+        Check(Tick(now+2400)==0 && p.Current.Paused && calls==3, "pause survives restart");
+        p.Enable(true);
+        p.Enable(false);
+        Check(Tick(now+3000)==0 && calls==3,"disable persisted checks");
+    }
+
     // Optional real local preview. The normal tests above use only synthetic data.
-    static void Preview()
+    static void Preview(string scratch)
     {
         var app = new App();
         app.InitializeComponent();
-        var window = new MainWindow { ShowInTaskbar=false, Left=-6000, Top=-6000, WindowStartupLocation=WindowStartupLocation.Manual };
+        var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SubscriptionsMonitor");
+        foreach (var name in new[] { "history.json", "antigravity.json" })
+            if (File.Exists(Path.Combine(local,name))) File.Copy(Path.Combine(local,name),Path.Combine(scratch,name));
+        var window = new MainWindow(new Collector(scratch, scratch)) { ShowInTaskbar=false, Left=-6000, Top=-6000, WindowStartupLocation=WindowStartupLocation.Manual };
         window.Show();
         window.Dispatcher.BeginInvoke(window.Start);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
