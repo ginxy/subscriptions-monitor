@@ -305,7 +305,7 @@ public sealed class Trend
 {
     public const int ForecastWindow = 48 * 3600;
     public const int MinForecastSpan = 540; // ~10m first bootstrap interval (with jitter tolerance)
-    public const double Tau = 0.8;          // Boost/stale state persistence time in hours
+    public const double Tau = 1.2;          // Boost/stale state persistence time in hours
     public const string NeedDataStatus = "Need new data to calculate predictions";
 
     public Reading Current { get; }
@@ -338,6 +338,21 @@ public sealed class Trend
             Status = NeedDataStatus;
             return;
         }
+        if (fresh.Length > 1)
+        {
+            var cleaned = new List<Reading>(fresh.Length);
+            long? maxReset = null;
+            foreach (var r in fresh)
+            {
+                if (r.Reset is long rst)
+                {
+                    if (maxReset != null && rst < maxReset.Value - 60 && rst <= r.Time) continue;
+                    if (maxReset == null || rst > maxReset.Value) maxReset = rst;
+                }
+                cleaned.Add(r);
+            }
+            if (cleaned.Count > 0) fresh = cleaned.ToArray();
+        }
 
         Current = fresh[^1];
         var c = Current;
@@ -359,10 +374,18 @@ public sealed class Trend
             return;
         }
 
-        // Contiguous suffix in the current reset cycle for short-term pace.
-        int cycleStart = usable.Length - 1;
-        while (cycleStart > 0 && SameCycle(usable[cycleStart - 1], usable[cycleStart])) cycleStart--;
-        var cycle = usable[cycleStart..];
+        // Readings in the current reset cycle for short-term pace.
+        Reading[] cycle;
+        if (c.Reset != null)
+        {
+            cycle = usable.Where(r => r.Reset != null && SameCycle(r, c)).ToArray();
+        }
+        else
+        {
+            int cycleStart = usable.Length - 1;
+            while (cycleStart > 0 && SameCycle(usable[cycleStart - 1], usable[cycleStart])) cycleStart--;
+            cycle = usable[cycleStart..];
+        }
 
         long? anchorTime = null;
         double anchorLevel = 0;
@@ -395,18 +418,29 @@ public sealed class Trend
             return;
         }
 
-        // Partition usable readings into contiguous same-cycle segments across the 48-hour sliding window.
-        var segments = new List<Reading[]>();
-        int segStart = 0;
-        for (int i = 1; i < usable.Length; i++)
+        // Partition usable readings into same-cycle segments across the 48-hour sliding window,
+        // coalescing non-adjacent entries that share a confirmed Reset timestamp so interleaved
+        // reset clocks never double-count the same cycle.
+        var segLists = new List<List<Reading>>();
+        foreach (var r in usable)
         {
-            if (!SameCycle(usable[i - 1], usable[i]))
+            List<Reading>? target = null;
+            if (r.Reset != null)
             {
-                segments.Add(usable[segStart..i]);
-                segStart = i;
+                for (int i = segLists.Count - 1; i >= 0; i--)
+                {
+                    var last = segLists[i][^1];
+                    if (last.Reset != null && SameCycle(last, r)) { target = segLists[i]; break; }
+                }
             }
+            else if (segLists.Count > 0 && segLists[^1][^1].Reset == null && SameCycle(segLists[^1][^1], r))
+            {
+                target = segLists[^1];
+            }
+            if (target != null) target.Add(r);
+            else segLists.Add([r]);
         }
-        segments.Add(usable[segStart..]);
+        var segments = segLists.Select(l => l.ToArray()).ToList();
 
         long cutoff48 = now - ForecastWindow;
         long effectiveNow = silent > 0 ? Math.Max(c.Time, now) : c.Time;

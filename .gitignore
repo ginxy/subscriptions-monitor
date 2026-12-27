@@ -7,12 +7,14 @@ __pycache__/
 
 # Local investigation notes, diagnostics and user data
 /PLAN.md
+/research/
 .env
 .env.*
 *.log
 *.jsonl
 history.json
 antigravity.json
+antigravity-sessions.json
 capture.active
 settings.json
 *.pdb

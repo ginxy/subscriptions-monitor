@@ -74,6 +74,29 @@ class Checks
             Check(withDip.Projected != null && !withDip.NeedsData && withDip.Measured > 0,
                 "minor backend dips do not erase forecast");
 
+            // Stale already-expired cached statusLine ping after a newer cycle is ignored (no false expiry or double count)
+            var live5hA = new Reading("Antigravity", "gemini-5h", 0, time - 3600, time + 3600, 4.0);
+            var live5hB = live5hA with { Time = time - 120, Used = 6.3 };
+            var staleCached = new Reading("Antigravity", "gemini-5h", 0, time - 60, time - 5 * 3600, 18.85);
+            var live5hC = live5hA with { Time = time, Used = 6.8 };
+            var cleanRef = new Trend([live5hA, live5hB, live5hC], time, 48);
+            var withStaleMid = new Trend([live5hA, live5hB, staleCached, live5hC], time, 48);
+            var withStaleTail = new Trend([live5hA, live5hB, staleCached], time, 48);
+            Check(withStaleMid.Points.Length == 3 && Math.Abs(withStaleMid.Rate!.Value - cleanRef.Rate!.Value) < 1e-6 &&
+                !withStaleTail.Expired && withStaleTail.Current.Used == 6.3,
+                "stale already-expired cached reset ping is filtered out");
+
+            // Interleaved unexpired reset clocks coalesce per cycle without double-counting 48h usage
+            var rA1 = new Reading("Codex", "codex", 10080, time - 7200, time + 120 * 3600, 2);
+            var rB1 = new Reading("Codex", "codex", 10080, time - 3600, time + 140 * 3600, 0);
+            var rA2 = rA1 with { Time = time - 1800, Used = 3 };
+            var rB2 = rB1 with { Time = time, Used = 1 };
+            var interleaved = new Trend([rA1, rB1, rA2, rB2], time, 48);
+            var separated = new Trend([rA1, rA2, rB1, rB2], time, 48);
+            Check(interleaved.Rate != null && separated.Rate != null &&
+                Math.Abs(interleaved.Rate.Value - separated.Rate.Value) < 0.05 && interleaved.Measured is > 0.5 and < 2.0,
+                "interleaved reset clocks coalesce by cycle without double-counting");
+
             // >5-day-old readings discarded completely -> Need new data to calculate predictions
             var old5d = new Reading("Antigravity", "gemini-weekly", 0, time - Collector.MaxAge - 3600, time + 48 * 3600, 20);
             var discarded = new Trend([old5d], time, 48);

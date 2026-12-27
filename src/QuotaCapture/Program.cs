@@ -111,15 +111,28 @@ try
         if (rows.Count > 0)
         {
             var dest = Path.Combine(directory, "antigravity.json");
-            var serialized = JsonSerializer.Serialize(rows);
             bool unchanged = false;
             if (File.Exists(dest) && new FileInfo(dest).Length < 65536)
             {
                 try
                 {
                     using var previous = JsonDocument.Parse(File.ReadAllBytes(dest));
-                    if (previous.RootElement.TryGetProperty("Buckets", out var buckets)
-                        && buckets.GetRawText() == serialized) unchanged = true;
+                    if (previous.RootElement.TryGetProperty("Buckets", out var buckets) && buckets.ValueKind == JsonValueKind.Object)
+                    {
+                        var prevRaw = buckets.GetRawText();
+                        var prevMap = JsonSerializer.Deserialize<Dictionary<string, Balance>>(prevRaw);
+                        if (prevMap != null)
+                        {
+                            foreach (var key in rows.Keys.ToArray())
+                            {
+                                var incoming = rows[key];
+                                if (incoming.Reset is long r && r <= nowUnix &&
+                                    prevMap.TryGetValue(key, out var prev) && prev?.Reset is long pr && pr > r + 60)
+                                    rows[key] = prev;
+                            }
+                        }
+                        if (prevRaw == JsonSerializer.Serialize(rows)) unchanged = true;
+                    }
                 }
                 catch (JsonException) { }
             }
