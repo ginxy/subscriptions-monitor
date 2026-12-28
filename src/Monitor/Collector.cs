@@ -19,7 +19,9 @@ public sealed class Collector : IDisposable
     readonly Dictionary<string, long> offsets = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, CodexSessionState> codexSessions = new(StringComparer.OrdinalIgnoreCase);
     readonly List<Reading> samples = new();
-    readonly string history;
+    readonly string history, contextPath;
+    readonly Dictionary<string, SessionContext> contexts = new(StringComparer.OrdinalIgnoreCase);
+    bool contextsDirty;
     FileSystemWatcher? watcher;
     long nextScan, earliest;
     bool dirty;
@@ -46,6 +48,64 @@ public sealed class Collector : IDisposable
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         { warning = "History unreadable. Rebuilding from local data."; }
+        contextPath = Path.Combine(dataDir, "session-contexts.json");
+        try
+        {
+            if (File.Exists(contextPath))
+                foreach (var row in JsonSerializer.Deserialize<SessionContext[]>(File.ReadAllBytes(contextPath)) ?? [])
+                    if (row != null && row.ValidAt(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), earliest))
+                        contexts[row.Key] = row;
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        { warning = "Saved sessions unreadable. Rebuilding from local data."; }
+    }
+
+    // The UI can change visibility while a background scan is in progress.
+    public SessionContext[] Contexts()
+    {
+        lock (contexts)
+            return contexts.Values.OrderByDescending(s => Math.Round(s.UsedPercent, 1))
+                .ThenByDescending(s => s.Time).ToArray();
+    }
+
+    public void SetHidden(string key, bool hidden)
+    {
+        lock (contexts)
+        {
+            if (!contexts.TryGetValue(key, out var row)) return;
+            contexts[key] = row with { Hidden = hidden };
+            contextsDirty = true;
+            try { SaveContexts(); }
+            catch { contexts[key] = row; throw; }
+        }
+    }
+
+    void SaveContexts()
+    {
+        if (!contextsDirty) return;
+        File.WriteAllBytes(contextPath + ".tmp", JsonSerializer.SerializeToUtf8Bytes(contexts.Values, options));
+        File.Move(contextPath + ".tmp", contextPath, true);
+        contextsDirty = false;
+    }
+
+    void MergeContexts(IEnumerable<SessionContext> readings, long now)
+    {
+        lock (contexts)
+        {
+            foreach (var row in readings)
+            {
+                if (!row.ValidAt(now, earliest)) continue;
+                contexts.TryGetValue(row.Key, out var previous);
+                if (previous != null && previous.Time > row.Time) continue;
+                var updated = row with { Hidden = previous?.Hidden ?? false };
+                if (previous == updated) continue;
+                contexts[row.Key] = updated;
+                contextsDirty = true;
+            }
+            try { SaveContexts(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { warning = "Session context could not be saved."; }
+        }
     }
 
     record History(long Since, Reading[] Values);
@@ -74,6 +134,11 @@ public sealed class Collector : IDisposable
         if (clear)
         {
             samples.Clear();
+            lock (contexts)
+            {
+                contexts.Clear();
+                contextsDirty = true;
+            }
             foreach (var state in codexSessions.Values) state.ResetReading();
             try { File.Delete(Path.Combine(dataDir, "antigravity-sessions.json")); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -132,23 +197,26 @@ public sealed class Collector : IDisposable
         try
         {
             string sessionsPath = Path.Combine(dataDir, "antigravity-sessions.json");
-            if (File.Exists(sessionsPath) && new FileInfo(sessionsPath).Length < 65536)
-            {
-                var parsedSessions = Parse.AntigravitySessions(File.ReadAllBytes(sessionsPath));
-                if (parsedSessions.Count > 0 && parsedSessions.All(s => s.Time < now - SessionContext.MaxIdleSeconds))
-                    try { File.Delete(sessionsPath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-                else agyContexts.AddRange(parsedSessions);
-            }
+            if (File.Exists(sessionsPath))
+                agyContexts = Parse.AntigravitySessions(File.ReadAllBytes(sessionsPath));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        { warning = "Cannot read Antigravity sessions. Showing saved readings."; }
 
         if (samples.RemoveAll(s => s.Time < cutoff || s.Time > now + 60) > 0) dirty = true;
         var valid = incoming.Where(s => s.Time >= cutoff && s.Time <= now + 60).ToArray();
         if (valid.Length != 0 && valid.Any(s => !samples.Contains(s)))
         {
-            // One observation per bucket per minute, keeping the newest in each minute.
+            // Keep a direct weekly report over a cached terminal redraw in the same minute.
             var merged = samples.Concat(valid).OrderBy(s => s.Time)
-                .GroupBy(s => (s.Id, s.Time / 60)).Select(g => g.Last()).OrderBy(s => s.Time).ToArray();
+                .GroupBy(s => (s.Id, s.Time / 60))
+                .Select(g =>
+                {
+                    var last = g.Last();
+                    if (!last.GeminiWeekly || last.Disabled || last.Reset == null) return last;
+                    return g.LastOrDefault(s => s.FromReport && s.Reset == last.Reset) ?? last;
+                })
+                .OrderBy(s => s.Time).ToArray();
             if (!samples.SequenceEqual(merged))
             {
                 samples.Clear();
@@ -177,10 +245,9 @@ public sealed class Collector : IDisposable
             // time instead of making that group disappear or look freshly read.
             return last.Provider == "Antigravity" || last.Time == latest[last.Key];
         }).OrderBy(g => g[0].Provider == "Codex" ? 0 : 1).ThenBy(g => g[0].Name).ToArray();
-        var contexts = SessionContext.SelectActive(
-            codexSessions.Values.Select(s => s.ToContext(now)).OfType<SessionContext>().Concat(agyContexts),
-            now, earliest);
-        var status = new Dashboard(result, warning, contexts);
+        MergeContexts(codexSessions.Values.Select(s => s.ToContext(now)).OfType<SessionContext>()
+            .Concat(agyContexts), now);
+        var status = new Dashboard(result, warning, Contexts());
         warning = "";
         return status;
     }

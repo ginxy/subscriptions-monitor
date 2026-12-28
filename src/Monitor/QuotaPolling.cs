@@ -30,8 +30,11 @@ public sealed class QuotaPolling
     public State Current => state;
     public bool Checking { get; private set; }
 
-    public QuotaPolling(string directory, Func<CancellationToken, Task<string>>? fetch = null)
+    public QuotaPolling(string directory, Func<CancellationToken, Task<string>>? fetch = null,
+        bool resumeSchedule = false)
     {
+        // An in-place dashboard update can resume the existing schedule without an extra check.
+        startupChecked = resumeSchedule;
         this.directory = directory;
         this.fetch = fetch ?? ReadQuota;
         config = Path.Combine(directory, "quota-checks.json");

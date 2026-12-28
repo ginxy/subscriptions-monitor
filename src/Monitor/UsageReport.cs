@@ -76,7 +76,8 @@ public static class UsageReport
                 if (reset == null && seconds is > 0 and < 31622400) reset = observed + (long)seconds.Value;
                 double? used = fraction is >= 0 and <= 1 ? 100 * (1 - fraction.Value) : null;
                 if (used == null && amount is not >= 0 && !disabled) continue;
-                result.Add(new("Antigravity", key, 0, observed, reset, used, amount >= 0 ? amount : null, disabled));
+                result.Add(new("Antigravity", key, 0, observed, reset, used, amount >= 0 ? amount : null, disabled)
+                    { FromReport = true });
             }
         }
         return result;

@@ -19,7 +19,7 @@ Double-click **Start Subscriptions Monitor.cmd** or run `bin\SubscriptionsMonito
 - Close or minimize to hide the window. Click the tray icon to restore it. Right-click for **Open dashboard**, **Refresh local data** or **Exit**. The tooltip summarizes the highest recent usage for each provider.
 - Windows sign-in startup is opt-in. It registers the current executable with `--tray` in the current user's Run key.
 - **Data sources** shows the capture status and local paths. It can enable or disable Antigravity capture and clear both histories. Use one signed-in profile per provider. Clear history when switching accounts to keep previous readings out of new forecasts.
-- **Active session context** shows live context-window fullness for top-level interactive Codex and Antigravity sessions so you can see when to run `/compact`.
+- **Session context** shows the last reported context-window fullness for top-level interactive Codex and Antigravity sessions so you can see when to run `/compact`.
 
 ## How readings arrive
 
@@ -38,17 +38,24 @@ The **Data sources** toggle manages only the monitor's `statusLine` entry in `%U
 ## Reading the estimates
 
 - **pp/h** means percentage points per hour. Count-based limits use units per hour.
-- **Measured pace** reflects recent usage (`HOURLY PACE`) and decays smoothly during multi-hour idle stretches. **Sustainable now** divides the last reported remaining allowance by the time left now. The center mark on the meter represents that budget, and the fill shows measured pace up to twice that rate.
+- **Dual pace meter** compares two aligned bars against the same **Sustainable now** center mark (`1×` = remaining allowance divided by time left to reset, scale up to `2×`):
+  - **Live pace** (top bar) shows your current short-term burn rate (`HOURLY PACE`, decaying smoothly during multi-hour idle stretches) in a calm tint, since active coding bursts naturally exceed average sustainable pace.
+  - **Forecast pace** (bottom bar) shows the effective non-linear hourly burn rate to reset (`Burn(H) / H` from the 48-hour Boost / Stale model) alongside the non-linear **Next 1h** and **Reset** projections, turning warning orange only when projected to exhaust quota before reset.
 - **Est. at reset** (`% used`, or units `left` for count-based limits) uses a **48-hour sliding window** and a two-state **Boost / Stale** model (`U_reset = U_now + r_avg * H + (r_now - r_avg) * tau * (1 - e^(-H / tau))`, `tau = 1.2h`) rather than pure linear extrapolation. Active bursts add short-term momentum without projecting peak sprint speed across an entire week, and idle gaps or window resets do not erase past usage.
 - **Est. full** solves the same Boost / Stale curve for when usage would reach 100% before reset.
-- Local history is stored under `%LOCALAPPDATA%\SubscriptionsMonitor` and retained for **5 days** at one observation per minute per bucket. Readings older than 5 days are discarded completely; until at least ~10 minutes of fresh data are collected, forecasts display **Need new data to calculate predictions**. While the dashboard is off, the Antigravity helper retains only the latest changed snapshot. The dashboard never copies chat text or raw status-line input into its history.
+- **Gemini weekly** can receive conflicting balances from different terminals for the same reset time. A change of 5 percentage points or more waits for a direct quota report or two distinct new readings within 5 points of each other over two hours. Hover over a row marked **Conflicting reading** to see the pending value. A confirmed drop updates the balance while preserving previously measured consumption in the 48-hour pace. A new reset time takes effect immediately. This check uses local history and adds no requests.
+- Quota history is stored under `%LOCALAPPDATA%\SubscriptionsMonitor` and retained for **5 days** at one observation per minute per bucket. Readings older than 5 days are discarded completely; until at least ~10 minutes of fresh data are collected, forecasts display **Need new data to calculate predictions**. While the dashboard is off, the Antigravity helper retains only the latest changed snapshot. The dashboard never copies chat text or raw status-line input into its history.
 
-## Active session context
+## Session context
 
 - Tracks each top-level interactive conversation (`conversation_id` / `session_id`) rather than grouping globally by model name, so separate open terminals keep independent context meters while Antigravity **Orchestrator** planner/executor handoffs stay unified under one row.
 - Spawned subagents and headless `codex exec` jobs are excluded from the context list (while their Codex rate-limit headers still feed account quota history).
 - Compaction hints follow three tiers: **Healthy** (`< 60%`), **Consider `/compact`** (`60%–79%`), and **Compact recommended** (`>= 80%`).
-- Sessions with no activity for **3 hours** expire automatically, and a newer session in the same workspace folder supersedes an already-idle older session from that folder (for example after `/clear` or opening a new terminal).
+- Sessions stay visible when idle, closed or sharing a workspace. Click **×** to hide one. Choose **Show hidden sessions** and **Restore** to bring it back. Hidden rows continue to receive readings and are excluded from the tray peak.
+- The monitor checks local data every 8 seconds when visible and every 25 seconds in the tray. No terminal focus, input, model requests or extra quota checks are needed. **Last reading** shows the age of the last reported observation. Hover for its timestamp. If the CLI produces no new measurement, the previous value remains. Idle does not confirm that a terminal is still open.
+- The latest sanitized reading and visibility for each known session are saved in `%LOCALAPPDATA%\SubscriptionsMonitor\session-contexts.json` across restarts, independently of the five-day quota history. Antigravity capture also retains its latest readings while the monitor is off. **Clear usage history** resets both providers' stored sessions and visibility settings along with quota history.
+- Click a session row to focus its terminal when available (Windows Terminal, classic console hosts and persistent `pterm` sessions on `PATH`).
+- During an update, launching with `--resume-schedule` keeps the existing optional quota check schedule without an extra startup check. Normal launches retain the startup check.
 
 ## Build, test and shortcuts
 
@@ -60,7 +67,7 @@ Requires Windows and the .NET 8 Desktop Runtime. Building requires the .NET 8 SD
 .\install-shortcut.ps1
 ```
 
-The last command optionally creates Desktop and Start Menu shortcuts. The offline checks use synthetic files, a temporary settings file and separate helper fixtures. They do not launch either provider. No sibling project, Python installation, separate daemon or administrative permission is required at runtime.
+The last command optionally creates Desktop and Start Menu shortcuts. Run `dotnet run --project tests -c Release -- --visibility` for an additional offscreen hide and restore test. The offline checks use synthetic files, a temporary settings file and separate helper fixtures. They do not launch either provider. No sibling project, Python installation, separate daemon or administrative permission is required at runtime.
 
 ## Validation on 26 December 2026
 

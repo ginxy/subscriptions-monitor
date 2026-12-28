@@ -38,7 +38,8 @@ try {
     if ($keys.Count -ne 1 -or $keys[0] -notmatch '^[0-9a-f]{16}$') { throw 'Expected single hashed session key' }
     $entry = $sessMap.($keys[0])
     if ($entry.Folder -ne 'my-repo' -or $entry.Model -ne 'Gemini Carbon (High)' -or $entry.UsedPercent -ne 64.5 -or
-        $entry.UsedTokens -ne 338165 -or $entry.WindowTokens -ne 524288 -or $entry.State -ne 'working') { throw 'Wrong session context fields' }
+        $entry.UsedTokens -ne 338165 -or $entry.WindowTokens -ne 524288 -or $entry.State -ne 'working' -or
+        $entry.Pid -le 0) { throw 'Wrong session context fields' }
     Write-Output 'PASS  session context capture sanitizes paths and hashes conversation ID'
 
     $redraw = $ctxFixture.Replace('"terminal_width":110', '"terminal_width":132')
@@ -59,4 +60,16 @@ try {
         throw 'Compacted session values did not update in place'
     }
     Write-Output 'PASS  compact and Orchestrator handoff update the same session in place'
+    $old = [DateTimeOffset]::UtcNow.AddDays(-8).ToUnixTimeSeconds()
+    $many = @{}
+    $entry2.Observed = $old
+    foreach ($n in 1..400) { $many[$n.ToString('x16')] = $entry2 }
+    $json = @{ Sessions = $many } | ConvertTo-Json -Depth 6 -Compress
+    [IO.File]::WriteAllText((Resolve-Path $sessionsPath).Path, $json)
+    $ctxFixture | & $exe --fixture
+    $saved = (Get-Content -Raw -LiteralPath $sessionsPath | ConvertFrom-Json).Sessions
+    if (@($saved.PSObject.Properties).Count -ne 401 -or $saved.'0000000000000001'.Observed -ne $old) {
+        throw 'Helper discarded old or numerous contexts'
+    }
+    Write-Output 'PASS  helper retains old sessions and snapshots larger than 64 KiB'
 } finally { Pop-Location }

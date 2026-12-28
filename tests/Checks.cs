@@ -32,32 +32,40 @@ class Checks
             var t48 = new Trend([w0, w1, w2], time, 48);
             double rAvgExp = 16d / 48d;
             double expectedProj = 28 + rAvgExp * 100 + (2d - rAvgExp) * Trend.Tau * (1 - Math.Exp(-100 / Trend.Tau));
+            double expectedNext1h = 28 + rAvgExp + (2d - rAvgExp) * Trend.Tau * (1 - Math.Exp(-1d / Trend.Tau));
             Check(Math.Abs(t48.Rate!.Value - rAvgExp) < 1e-6 && Math.Abs(t48.Measured!.Value - 2d) < 1e-6 &&
                 Math.Abs(t48.Projected!.Value - expectedProj) < 1e-3 && t48.Projected < 70 &&
                 Math.Abs(t48.Budget!.Value - 72d / 100d) < 1e-6, "48h boost/stale forecast dampens burst");
+            Check(t48.Measured > t48.Budget && t48.ForecastPace < t48.Budget &&
+                Math.Abs(t48.ForecastPace!.Value - (expectedProj - 28) / 100d) < 1e-4 &&
+                Math.Abs(t48.NextHour!.Value - expectedNext1h) < 1e-4 &&
+                t48.NextHour < t48.Projected, "non-linear ForecastPace stays under budget and NextHour matches 1h decay");
 
             // Flat/idle reading still predicts from 48h window without blanking out
             var flat = new Trend([w0, w1, w1 with { Time = time }], time, 48);
             double flatExpected = 26 + (14d / 48d) * 100 - (14d / 48d) * Trend.Tau * (1 - Math.Exp(-100 / Trend.Tau));
-            Check(flat.Measured == 0 && flat.Projected != null && Math.Abs(flat.Projected.Value - flatExpected) < 1e-2,
-                "idle phase keeps 48h prediction");
+            Check(flat.Measured == 0 && flat.Projected != null && Math.Abs(flat.Projected.Value - flatExpected) < 1e-2 &&
+                flat.ForecastPace > 0 && flat.NextHour > 26,
+                "idle phase keeps 48h prediction and positive forecast pace");
 
             // Predictions remain available >1h after last reading (no 1h stale erasure) and H -> 0 converges to U_now
             var idleLater = new Trend([w0, w1, w2], time + 4 * 3600, 48);
             Check(!idleLater.Stale && idleLater.Projected != null && idleLater.Measured < 0.5 &&
                 idleLater.Budget > t48.Budget, "predictions persist past 1h idle and burst decays");
             var nearReset = new Trend([w0, w1, w2], time + 100 * 3600 - 60, 48);
-            Check(nearReset.Projected != null && Math.Abs(nearReset.Projected.Value - 28) < 0.05,
+            Check(nearReset.Projected != null && Math.Abs(nearReset.Projected.Value - 28) < 0.05 &&
+                nearReset.ForecastPace is double nfp && double.IsFinite(nfp) && nfp >= 0,
                 "H -> 0 converges smoothly to U_now");
-            Check(new Trend([w0, w1, w2], time + 100 * 3600, 48) is { Expired: true, Budget: null, Measured: null, Projected: null },
+            Check(new Trend([w0, w1, w2], time + 100 * 3600, 48) is { Expired: true, Budget: null, Measured: null, Projected: null, ForecastPace: null, NextHour: null },
                 "expired window hides metrics");
 
             // Early exhaustion on heavy 5h sprint solved on exponential curve
             var f0 = new Reading("Antigravity", "gemini-5h", 0, time - 3600, time + 2 * 3600, 30);
             var f1 = f0 with { Time = time, Used = 65 };
             var full = new Trend([f0, f1], time, 48);
-            Check(full.Projected == 100 && full.Exhaustion is long ex && ex > time && ex < time + 2 * 3600,
-                "early exhaustion solved on boost/stale curve");
+            Check(full.Projected == 100 && full.Exhaustion is long ex && ex > time && ex < time + 2 * 3600 &&
+                full.ForecastPace > full.Budget,
+                "early exhaustion solved on boost/stale curve and forecast pace exceeds budget");
 
             // Reset inside 48h and minor downward backend dips do NOT erase past usage
             var prevCycle = new Reading("Antigravity", "gemini-5h", 0, time - 5 * 3600, time - 3 * 3600, 10);
@@ -73,6 +81,7 @@ class Checks
             var withDip = new Trend([dip1, dip2, dip3, dip4], time, 48);
             Check(withDip.Projected != null && !withDip.NeedsData && withDip.Measured > 0,
                 "minor backend dips do not erase forecast");
+            WeeklyChecks(root.CreateSubdirectory("weekly").FullName, time);
 
             // Stale already-expired cached statusLine ping after a newer cycle is ignored (no false expiry or double count)
             var live5hA = new Reading("Antigravity", "gemini-5h", 0, time - 3600, time + 3600, 4.0);
@@ -100,11 +109,13 @@ class Checks
             // >5-day-old readings discarded completely -> Need new data to calculate predictions
             var old5d = new Reading("Antigravity", "gemini-weekly", 0, time - Collector.MaxAge - 3600, time + 48 * 3600, 20);
             var discarded = new Trend([old5d], time, 48);
-            Check(discarded.Stale && discarded.Projected == null && discarded.NeedsData &&
+            Check(discarded.Stale && discarded.Projected == null && discarded.ForecastPace == null &&
+                discarded.NextHour == null && discarded.NeedsData &&
                 discarded.Status == Trend.NeedDataStatus, ">5-day readings discarded with need-data status");
             var oneFresh = new Reading("Antigravity", "gemini-weekly", 0, time, time + 80 * 3600, 25);
             var afterDiscard = new Trend([old5d, oneFresh], time, 48);
-            Check(afterDiscard.Projected == null && afterDiscard.NeedsData, "1 fresh reading after >5d discard needs new data");
+            Check(afterDiscard.Projected == null && afterDiscard.ForecastPace == null &&
+                afterDiscard.NextHour == null && afterDiscard.NeedsData, "1 fresh reading after >5d discard needs new data");
             var tenMin = new Trend([old5d, oneFresh with { Time = time - 600, Used = 24.8 }, oneFresh], time, 48);
             Check(tenMin.Projected != null && !tenMin.NeedsData, "10 minutes of new data unlocks prediction");
 
@@ -112,7 +123,8 @@ class Checks
             var countA = new Reading("Antigravity", "custom", 10080, time - 3600, time + 6 * 3600, null, 10);
             var countB = countA with { Time = time, Remaining = 9 };
             var count = new Trend([countA, countB], time, 48);
-            Check(count.Measured == 1 && count.Projected is > 0 and < 9, "count quota forecast");
+            Check(count.Measured == 1 && count.Projected is > 0 and < 9 &&
+                count.ForecastPace > 0 && count.NextHour is double c1 && c1 > count.Projected && c1 < 9, "count quota forecast");
             var agy = Parse.Antigravity(Encoding.UTF8.GetBytes("""
                 {"Observed":"2026-02-02T12:00:00Z","Buckets":{"Gemini":{"Fraction":0.75},"ThirdParty":{"Remaining":0},"other":{}}}
                 """));
@@ -185,7 +197,8 @@ class Checks
                 Check(collector.Refresh(time+5,true).Series.All(g=>g.Length==1),"rotation");
             }
             ContextChecks(root.CreateSubdirectory("contexts").FullName, time);
-            if (args.Contains("--preview")) Preview(root.CreateSubdirectory("preview").FullName);
+            if (args.Contains("--preview") || args.Contains("--visibility"))
+                Preview(root.CreateSubdirectory("preview").FullName, args.Contains("--visibility"));
         }
         finally { root.Delete(true); }
     }
@@ -205,11 +218,11 @@ class Checks
             !UsageReport.ConfirmsNoUsage(ok.Replace("\"usage\",\"data\"", "\"prompt\",\"data\"")), "missing or unrelated response");
         int calls = 0;
         string reply = ok;
-        QuotaPolling Make() => new(directory, _ =>
+        QuotaPolling Make(bool resume = false) => new(directory, _ =>
         {
             calls++;
             return System.Threading.Tasks.Task.FromResult(reply);
-        });
+        }, resumeSchedule: resume);
         var p = Make();
         int Tick(long at, Reading[][] series) => p.CheckAsync(at, series, default).GetAwaiter().GetResult().Count;
         Reading[][] empty = [];
@@ -232,6 +245,9 @@ class Checks
         Check(RunStep(now + 7199) == 0 && calls == 7, "hourly interval holds until 60m after last check");
         Check(RunStep(now + 7200) == 1 && calls == 8, "normal hourly poll fires after 1 hour");
 
+        p = Make(resume: true);
+        Check(RunStep(now + 7250) == 0 && calls == 8, "update restart does not trigger an extra quota check");
+
         // Fresh application startup with existing <5d history polls once immediately, then hourly
         p = Make();
         Check(RunStep(now + 7300) == 1 && calls == 9, "new app start polls once immediately with existing history");
@@ -247,6 +263,59 @@ class Checks
         p.Enable(true);
         p.Enable(false);
         Check(RunStep(now + 21700) == 0 && calls == 11, "disable persisted checks");
+    }
+
+    static void WeeklyChecks(string directory, long now)
+    {
+        long reset = now + 20 * 3600;
+        Reading Sample(int minutes, double used) =>
+            new("Antigravity", "gemini-weekly", 0, now - minutes * 60, reset, used);
+        var start = Sample(48 * 60, 32);
+        var high = Sample(160, 61.76676);
+        var last = Sample(80, 65);
+        var low = Sample(55, .13459);
+        var old = Sample(12, 61.05646);
+        var next = Sample(10, 1.70057);
+        var replay = Sample(7, 61.76676);
+        var latest = Sample(0, 2.2401);
+        var isolated = new Trend([start, high, last, low], now, 48);
+        Check(isolated.Current == last && isolated.Unconfirmed == low && isolated.Points.Length == 3,
+            "isolated weekly drop waits for confirmation without changing the clock");
+        var corrected = new Trend([start, high, last, low, old, next, replay, latest], now, 48);
+        double expected = 65 - 32 + 2.2401 - .13459;
+        Check(corrected.Current == latest && corrected.Points.SequenceEqual(new[] { start, high, last, low, next, latest })
+            && Math.Abs(corrected.Rate!.Value - expected / 48) < 1e-6 && corrected.Measured is > 2 and < 3
+            && corrected.Projected is > 10 and < 25 && corrected.Exhaustion == null,
+            "same-clock weekly adjustment preserves 48h burn and excludes interleaved stale readings");
+        var single = new Trend([start, high, last, low, old, next, replay], now, 48);
+        Check(single.Current == next && single.Unconfirmed == replay && single.Projected is < 25,
+            "cached high cannot cause false weekly exhaustion");
+        var direct = UsageReport.Read("""
+            {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[
+            {"bucket_id":"gemini-weekly","remaining_fraction":0.9986541,"reset_in_seconds":75300}]}]}}}
+            """, low.Time).Single();
+        var confirmed = new Trend([start, high, last, direct, old, replay], now, 48);
+        Check(confirmed.Current == direct && confirmed.Current.Reset == reset && confirmed.Projected is < 25,
+            "direct report accepts a lower balance immediately and stale replies cannot undo it");
+        var duplicate = new Trend([start, high, last, direct, old, old with { Time = now }], now, 48);
+        Check(duplicate.Current == direct, "repeated identical redraws cannot confirm a jump");
+        var spike = new Trend([start, high, last, direct, Sample(10, 8), Sample(0, 9)], now, 48);
+        Check(spike.Current.Used == 9 && spike.Unconfirmed == null, "distinct readings confirm a real weekly surge");
+        var renewed = Sample(0, 0) with { Reset = now + 168 * 3600 };
+        Check(new Trend([start, high, last, renewed], now, 48).Current == renewed,
+            "a changed weekly reset clock starts immediately");
+
+        long minute = now / 60 * 60 - 120;
+        var report = direct with { Time = minute };
+        using (var collector = new Collector(directory, directory))
+        {
+            collector.Import([last, report, replay with { Time = minute + 15 }]);
+            collector.Refresh(now);
+        }
+        using var restarted = new Collector(directory, directory);
+        var series = restarted.Refresh(now).Series.Single();
+        Check(series.Length == 2 && series[^1] == report && new Trend(series, now, 48).Current == report,
+            "weekly report wins its minute and survives restart");
     }
 
     static void ContextChecks(string directory, long now)
@@ -319,25 +388,29 @@ class Checks
                 d.Contexts[0].CompactionHint == "Healthy" && d.Contexts[0].State == "idle",
                 "Codex compaction drops context and task_complete marks idle");
 
-            // Antigravity sessions: Orchestrator handoff, 3h expiry, same-folder idle superseding, concurrent working kept
+            // Antigravity sessions: idle and same-folder sessions remain independent
             var agyFile = Path.Combine(dataDir, "antigravity-sessions.json");
             File.WriteAllText(agyFile, JsonSerializer.Serialize(new {
                 Sessions = new System.Collections.Generic.Dictionary<string, object> {
                     ["1111222233334444"] = new { Folder = "subscriptions-monitor", Model = "Gemini Carbon (High)", UsedPercent = 72.5, UsedTokens = 380000L, WindowTokens = 524288L, State = "idle", Observed = now - 600 },
                     ["5555666677778888"] = new { Folder = "subscriptions-monitor", Model = "Gemini Helium (High)", UsedPercent = 18.0, UsedTokens = 94000L, WindowTokens = 524288L, State = "idle", Observed = now - 30 },
                     ["9999aaaabbbbcccc"] = new { Folder = "other-repo", Model = "Gemini Neon (High)", UsedPercent = 62.0, UsedTokens = 325000L, WindowTokens = 524288L, State = "working", Observed = now - 20 },
-                    ["ddddeeeeffff0000"] = new { Folder = "expired-repo", Model = "Gemini Neon (High)", UsedPercent = 91.0, UsedTokens = 477000L, WindowTokens = 524288L, State = "idle", Observed = now - SessionContext.MaxIdleSeconds - 60 }
+                    ["ddddeeeeffff0000"] = new { Folder = "expired-repo", Model = "Gemini Neon (High)", UsedPercent = 91.0, UsedTokens = 477000L, WindowTokens = 524288L, State = "idle", Observed = now - 7 * 86400 }
                 }
             }));
             d = collector.Refresh(now, true);
-            Check(d.Contexts.Length == 3 &&
-                d.Contexts.All(c => c.Folder != "expired-repo") &&
-                d.Contexts.Count(c => c.Provider == "Antigravity" && c.Folder == "subscriptions-monitor") == 1 &&
-                d.Contexts.Single(c => c.Provider == "Antigravity" && c.Folder == "subscriptions-monitor").Model == "Gemini Helium (High)" &&
-                d.Contexts[0].Folder == "other-repo",
-                "Antigravity sessions prune >3h idle, supersede older idle session in same folder, and sort fullest first");
+            Check(d.Contexts.Length == 5 && d.Contexts.Any(c => c.Folder == "expired-repo") &&
+                d.Contexts.Count(c => c.Folder == "subscriptions-monitor") == 2 &&
+                d.Contexts[0].UsedPercent == d.Contexts.Max(c => c.UsedPercent),
+                "idle and same-folder sessions stay visible, fullest first");
 
-            // Concurrently working older session in same folder is NOT superseded
+            var key = d.Contexts.Single(c => c.Provider == "Codex").Key;
+            collector.SetHidden(key, true);
+            File.AppendAllText(interactiveFile, Tok(now - 1, 50000, 9700000, 258400, 24) + "\n");
+            d = collector.Refresh(now, true);
+            Check(d.Contexts.Single(c => c.Hidden) is { UsedTokens: 50000 } && d.Contexts.Length == 5,
+                "hidden sessions receive new readings without reappearing");
+
             File.WriteAllText(agyFile, JsonSerializer.Serialize(new {
                 Sessions = new System.Collections.Generic.Dictionary<string, object> {
                     ["1111222233334444"] = new { Folder = "subscriptions-monitor", Model = "Gemini Carbon (High)", UsedPercent = 72.5, UsedTokens = 380000L, WindowTokens = 524288L, State = "working", Observed = now - 120 },
@@ -348,21 +421,105 @@ class Checks
             Check(d.Contexts.Count(c => c.Provider == "Antigravity" && c.Folder == "subscriptions-monitor") == 2,
                 "concurrently working session in same folder stays visible");
 
+            File.Delete(interactiveFile);
+            File.Delete(agyFile);
+            using var restarted = new Collector(dataDir, sessDir);
+            d = restarted.Refresh(now + 8 * 86400, true);
+            Check(d.Contexts.Length == 5 && d.Contexts.Single(c => c.Hidden).Time == now - 1 &&
+                d.Series.Length == 0, "restart preserves visibility and last reading beyond quota retention without sources");
+            restarted.SetHidden(key, false);
+            using var restored = new Collector(dataDir, sessDir);
+            Check(restored.Refresh(now, true).Contexts.All(c => !c.Hidden), "manual restore survives restart");
+            File.WriteAllText(agyFile, "{}");
             // Clear history wipes active contexts and deletes antigravity-sessions.json
-            d = collector.Refresh(now, true, true);
-            Check(d.Contexts.Length == 0 && !File.Exists(agyFile), "clear history resets active session contexts");
+            d = restored.Refresh(now, true, true);
+            using var cleared = new Collector(dataDir, sessDir);
+            Check(cleared.Refresh(now, true).Contexts.Length == 0 && d.Contexts.Length == 0 && !File.Exists(agyFile), "clear history resets active session contexts");
         }
+
+        // Terminal focus metadata parsing and pure resolution helpers
+        var parsedWithMeta = Parse.AntigravitySessions(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new {
+            Sessions = new System.Collections.Generic.Dictionary<string, object> {
+                ["aaaa1111bbbb2222"] = new { Folder = "my-app", Model = "Orchestrator (Neon)", UsedPercent = 40.0, State = "working", Observed = now, Pid = 12345, PTermId = "A1B2C3D4" },
+                ["cccc3333dddd4444"] = new { Folder = "other-app", Model = "Orchestrator (Neon)", UsedPercent = 30.0, State = "idle", Observed = now, Pid = -5, PTermId = "not-hex!" }
+            }
+        })));
+        var sGood = parsedWithMeta.Single(s => s.Session == "aaaa1111bbbb2222");
+        var sBad = parsedWithMeta.Single(s => s.Session == "cccc3333dddd4444");
+        Check(sGood.Pid == 12345 && sGood.PTermId == "a1b2c3d4" && sBad.Pid == null && sBad.PTermId == null,
+            "Antigravity session parser accepts valid Pid/PTermId and sanitizes invalid values");
+
+        const string ptermSample = """
+            ID         NAME                 SHELL        STATE          PID      UPTIME       CWD
+            -----------------------------------------------------------------------------------------------
+            a1b2c3d4   subs-monitor         Git Bash     Attached(1)    12345    1d 01h 58m   C:\Users\Jane Doe\subscriptions-monitor
+            1234abcd   demo-framework       Git Bash     Background     23456    1d 00h 33m   C:\Users\Jane Doe\demo-framework
+            deadbeef   old-job              PowerShell   Exited(0)      9999     00h 05m 10s  C:\Users\Jane Doe\old-job
+            """;
+        var ptermRows = TerminalFocus.ParsePTermList(ptermSample);
+        Check(ptermRows.Count == 3 &&
+            ptermRows[0] is { Id: "a1b2c3d4", Name: "subs-monitor", Running: true, Attached: true, Pid: 12345, Cwd: @"C:\Users\Jane Doe\subscriptions-monitor" } &&
+            ptermRows[1] is { Id: "1234abcd", Name: "demo-framework", Running: true, Attached: false, Pid: 23456 } &&
+            ptermRows[2] is { Id: "deadbeef", Running: false, Attached: false },
+            "ParsePTermList parses fixed-width columns with spaces in shell, uptime and cwd");
+
+        Check(TerminalFocus.TitleContainsFolder("my-app - PowerShell", "my-app") &&
+            TerminalFocus.TitleContainsFolder("[PTerm] my-app (a1b2c3d4)", "my-app") &&
+            TerminalFocus.TitleContainsFolder(@"C:\work\my-app", "my-app") &&
+            !TerminalFocus.TitleContainsFolder("my-app-2 - PowerShell", "my-app") &&
+            !TerminalFocus.TitleContainsFolder("super_my-app", "my-app"),
+            "TitleContainsFolder matches exact folder token boundaries");
+
+        var byPid = new System.Collections.Generic.Dictionary<int, TerminalFocus.ProcEntry> {
+            [18404] = new(18404, 1000, "WindowsTerminal.exe"),
+            [16332] = new(16332, 18404, "powershell.exe"),
+            [26008] = new(26008, 16332, "agy.EXE"),
+            [13712] = new(13712, 18372, "powershell.exe"),
+            [2360] = new(2360, 13712, "codex.exe"),
+            [23932] = new(23932, 2360, "codex.exe"),
+            [3144] = new(3144, 2360, "codex.exe")
+        };
+        var children = byPid.Values.GroupBy(p => p.ParentPid).ToDictionary(g => g.Key, g => g.ToList());
+        var anc = TerminalFocus.GetInteractiveAncestors(26008, byPid);
+        var rootCodex = TerminalFocus.FindRootAgentPids("codex.exe", byPid);
+        Check(anc.SequenceEqual([26008, 16332]) &&
+            rootCodex.SequenceEqual([2360]) &&
+            TerminalFocus.HasDescendantExe(13712, "codex.exe", children) &&
+            !TerminalFocus.HasDescendantExe(16332, "codex.exe", children),
+            "TerminalFocus stops ancestor walk before WindowsTerminal, filters codex daemons, and checks descendants");
     }
 
-    // Optional real local preview. The normal tests above use only synthetic data.
-    static void Preview(string scratch)
+    static Button? FindAction(DependencyObject node)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+        {
+            var child = VisualTreeHelper.GetChild(node, i);
+            if (child is Button { Content: "×" or "Restore" } button) return button;
+            if (FindAction(child) is Button action) return action;
+        }
+        return null;
+    }
+
+    static void Preview(string scratch, bool visibilityTest)
     {
         var app = new App();
         app.InitializeComponent();
         var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SubscriptionsMonitor");
-        foreach (var name in new[] { "history.json", "antigravity.json", "antigravity-sessions.json" })
-            if (File.Exists(Path.Combine(local,name))) File.Copy(Path.Combine(local,name),Path.Combine(scratch,name));
+        if (visibilityTest)
+        {
+            var sample = new SessionContext("Codex", "abc123", "project", "model", 83, 83000, 100000, "idle",
+                DateTimeOffset.UtcNow.AddDays(-7).ToUnixTimeSeconds());
+            File.WriteAllText(Path.Combine(scratch, "session-contexts.json"), JsonSerializer.Serialize(new[] { sample }));
+        }
+        else
+        {
+            foreach (var name in new[] { "history.json", "antigravity.json", "antigravity-sessions.json", "session-contexts.json" })
+                if (File.Exists(Path.Combine(local,name))) File.Copy(Path.Combine(local,name),Path.Combine(scratch,name));
+        }
         var window = new MainWindow(new Collector(scratch, scratch)) { ShowInTaskbar=false, Left=-6000, Top=-6000, WindowStartupLocation=WindowStartupLocation.Manual };
+        string tip = "";
+        window.TrayChanged += text => tip = text;
+        window.ShowActivated = false;
         window.Show();
         window.Dispatcher.BeginInvoke(window.Start);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
@@ -372,12 +529,35 @@ class Checks
             var codex = (ItemsControl)window.FindName("CodexRows");
             var agy = (ItemsControl)window.FindName("AgyRows");
             var ctx = (ItemsControl)window.FindName("ContextRows");
+            var paceMeter = (FrameworkElement)window.FindName("PaceMeter");
+            var forecastMeter = (FrameworkElement)window.FindName("ForecastMeter");
             Console.WriteLine($"Codex rows: {codex.Items.Count}, Antigravity rows: {agy.Items.Count}, Context rows: {ctx.Items.Count}");
-            var bmp = new RenderTargetBitmap((int)window.ActualWidth,(int)window.ActualHeight,96,96,PixelFormats.Pbgra32);
-            bmp.Render((Visual)window.Content);
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(bmp));
-            using (var file = File.Create("bin/preview.png")) encoder.Save(file);
+            if (paceMeter.Visibility == Visibility.Visible)
+                Check(forecastMeter.Visibility == Visibility.Visible, "forecast pace meter visible for active forecastable row");
+            if (visibilityTest)
+            {
+                var toggle = (Button)window.FindName("HiddenSessions");
+                void Click(Button b)
+                {
+                    b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    window.UpdateLayout();
+                }
+                Check(ctx.Items.Count == 1 && tip.Contains("Ctx 83%"), "idle session appears in dashboard and tray");
+                Click(FindAction(ctx)!);
+                Check(ctx.Items.Count == 0 && toggle.IsVisible && !tip.Contains("Ctx"), "hide last row and exclude from tray");
+                Click(toggle);
+                Check(ctx.Items.Count == 1 && FindAction(ctx)!.Content.Equals("Restore"), "show hidden sessions");
+                Click(FindAction(ctx)!);
+                Check(ctx.Items.Count == 1 && !toggle.IsVisible && tip.Contains("Ctx 83%"), "restore last hidden row");
+            }
+            else
+            {
+                var bmp = new RenderTargetBitmap((int)window.ActualWidth,(int)window.ActualHeight,96,96,PixelFormats.Pbgra32);
+                bmp.Render((Visual)window.Content);
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bmp));
+                using (var file = File.Create("bin/preview.png")) encoder.Save(file);
+            }
             window.Close();
             Check(!window.IsVisible, "close hides dashboard");
             window.Stop();

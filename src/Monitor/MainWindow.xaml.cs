@@ -23,16 +23,31 @@ public partial class MainWindow : Window
         "SubscriptionsMonitor");
     static readonly string Sessions = Path.Combine(Environment.GetEnvironmentVariable("CODEX_HOME") ??
         Path.Combine(Home, ".codex"), "sessions");
+    static readonly SolidColorBrush CodexLiveBrush = FrozenBrush(0x74, 0x9C, 0xE2);
+    static readonly SolidColorBrush AgyLiveBrush = FrozenBrush(0x56, 0xAF, 0xA2);
+    static readonly SolidColorBrush CodexForecastBrush = FrozenBrush(0x31, 0x65, 0xCE);
+    static readonly SolidColorBrush AgyForecastBrush = FrozenBrush(0x00, 0x85, 0x74);
+    static readonly SolidColorBrush OverBudgetBarBrush = FrozenBrush(0xC4, 0x51, 0x27);
+    static readonly SolidColorBrush OverBudgetInkBrush = FrozenBrush(0xB6, 0x44, 0x18);
+    static readonly SolidColorBrush MetricInkBrush = FrozenBrush(0x18, 0x2D, 0x49);
+    static SolidColorBrush FrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
     readonly Integration integration = new(Path.Combine(Home, ".gemini", "antigravity-cli", "settings.json"),
         Path.Combine(AppContext.BaseDirectory, "capture", "QuotaCapture.exe"));
     readonly DispatcherTimer timer = new();
     readonly CancellationTokenSource lifetime = new();
     readonly QuotaPolling? polling;
+    readonly HashSet<string> focusing = new(StringComparer.OrdinalIgnoreCase);
     Collector? collector;
-    bool busy, stopping, clearPending;
+    bool busy, stopping, clearPending, viewingHidden;
     Dashboard? dashboard;
     string? selected;
     Trend? chart;
+    (string Text, long Until) focusNotice;
     int Hours => Range.SelectedIndex switch { 0 => 1, 1 => 24, _ => 48 };
     public event Action<string>? TrayChanged;
 
@@ -42,7 +57,8 @@ public partial class MainWindow : Window
     {
         collector = source;
         // Test/preview collectors must never inherit the user's live opt-in.
-        if (source == null) polling = new QuotaPolling(Data);
+        if (source == null) polling = new QuotaPolling(Data,
+            resumeSchedule: Environment.GetCommandLineArgs().Contains("--resume-schedule"));
         InitializeComponent();
         ShowSourceMode();
         Closing += (_, e) => { if (!stopping && !Dispatcher.HasShutdownStarted) { e.Cancel = true; Hide(); } };
@@ -93,6 +109,8 @@ public partial class MainWindow : Window
                 return collector.Refresh(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             });
             if (stopping) return;
+            // A visibility change may have landed while an optional quota check ran.
+            dashboard = dashboard with { Contexts = collector!.Contexts() };
             ShowSourceMode();
             Scanned.Text = $"Local scan  {DateTime.Now:HH:mm:ss}";
             SetWarning(dashboard.Warning);
@@ -167,6 +185,8 @@ public partial class MainWindow : Window
         var ink = !valid || t.Stale ? "#8699AC" : c.Used >= 90 ? "#C45127" :
             c.Provider == "Codex" ? "#3165CE" : "#008574";
         string observed = $"Observed {Local(c.Time, "dd MMM yyyy HH:mm:ss")}";
+        if (t.Unconfirmed is { Used: double pending } other)
+            observed += $"\nConflicting reading of {Num(pending)}% at {Local(other.Time, "HH:mm:ss")}. Showing the last confirmed balance.";
         return new
         {
             c.Id, c.Name, Selected = c.Id == selected,
@@ -182,10 +202,30 @@ public partial class MainWindow : Window
             Span = t.Hours > 0 ? $"over {Duration((long)(t.Hours * 3600))}" : "",
             Forecast = t.Projected is double projection ? Num(projection) + (pct ? "% used" : " left") : "—",
             ForecastInk = t.Exhaustion != null ? "#B64418" : "#182D49",
-            State = t.Exhaustion is long limit ? $"Est. full {Local(limit, "dd MMM HH:mm")}" : t.Status,
+            State = t.Exhaustion is long limit ? $"Est. full {Local(limit, "dd MMM HH:mm")}" :
+                t.Unconfirmed != null && valid ? "Conflicting reading" : t.Status,
             Countdown = t.Expired ? "Reset passed" : c.Reset is long time ? Duration(time - now) : "—",
             Date = c.Reset is long reset ? (t.Expired ? Duration(now - reset) + " ago" : Local(reset)) : "Not reported"
         };
+    }
+
+    void ToggleHiddenSessions(object sender, RoutedEventArgs e)
+    {
+        viewingHidden = !viewingHidden;
+        Render();
+    }
+
+    void ChangeVisibility(object sender, RoutedEventArgs e)
+    {
+        if (collector == null || dashboard == null || sender is not Button { Tag: SessionContext row }) return;
+        try
+        {
+            collector.SetHidden(row.Key, !row.Hidden);
+            dashboard = dashboard with { Contexts = collector.Contexts() };
+            Render();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { SetWarning("Could not save session visibility. Check access to local storage."); }
     }
 
     object ContextRow(SessionContext s, long now)
@@ -199,6 +239,9 @@ public partial class MainWindow : Window
         long age = Math.Max(0, now - s.Time);
         return new
         {
+            Source = s,
+            ActionLabel = s.Hidden ? "Restore" : "\u00d7",
+            ActionTip = $"{(s.Hidden ? "Restore" : "Hide")} {s.Title}",
             s.Title,
             ProviderLabel = s.Provider,
             Percent = $"{Num(s.UsedPercent)}%",
@@ -211,7 +254,7 @@ public partial class MainWindow : Window
             Free = $"{Num(Math.Max(0, 100 - s.UsedPercent))}% free",
             Activity = working ? "Working" : "Idle",
             Updated = age < 15 ? "just now" : $"{Duration(age)} ago",
-            Tooltip = $"{s.Provider} · {s.Title}\nObserved {Local(s.Time, "dd MMM yyyy HH:mm:ss")}\n" +
+            Tooltip = $"{s.Provider} · {s.Title}\nObserved {Local(s.Time, "dd MMM yyyy HH:mm:ss")}   ·   Click to focus terminal\n" +
                 "Thresholds: <60% Healthy · 60–79% Consider /compact · ≥80% Compact recommended"
         };
     }
@@ -223,15 +266,15 @@ public partial class MainWindow : Window
         var rows = dashboard.Series.Select(g => new Trend(g, now, Hours)).ToArray();
         var codex = rows.Where(t => t.Current.Provider == "Codex").ToArray();
         var agy = rows.Where(t => t.Current.Provider == "Antigravity").ToArray();
-        var contexts = dashboard.Contexts ?? [];
+        var visible = dashboard.Contexts.Where(c => !c.Hidden).ToArray();
         string Tip(Trend[] group)
         {
             var used = group.Where(t => !t.Expired && !t.Stale && !t.Current.Disabled)
                 .Max(t => t.Current.Used);
             return used == null ? "—" : $"{used:0.#}%";
         }
-        TrayChanged?.Invoke(contexts.Length > 0
-            ? $"Codex {Tip(codex)} | Agy {Tip(agy)} | Ctx {contexts.Max(c => c.UsedPercent):0.#}%"
+        TrayChanged?.Invoke(visible.Length > 0
+            ? $"Codex {Tip(codex)} | Agy {Tip(agy)} | Ctx {visible.Max(c => c.UsedPercent):0.#}%"
             : $"Peak used · Codex {Tip(codex)}  |  Antigravity {Tip(agy)}");
         if (!IsVisible) return;
         chart = rows.FirstOrDefault(t => t.Current.Id == selected)
@@ -250,34 +293,45 @@ public partial class MainWindow : Window
             : "Waiting for an interactive Antigravity session. For automatic updates, enable quota checks in Data sources.";
         CodexRows.ItemsSource = codex.Select(t => Row(t, now)).ToArray();
         AgyRows.ItemsSource = agy.Select(t => Row(t, now)).ToArray();
+        int hiddenCount = dashboard.Contexts.Length - visible.Length;
+        if (hiddenCount == 0) viewingHidden = false;
+        HiddenSessions.Visibility = hiddenCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        HiddenSessions.Content = viewingHidden ? "Back to visible sessions" : $"Show hidden sessions ({hiddenCount})";
+        var contexts = viewingHidden ? dashboard.Contexts.Where(c => c.Hidden).ToArray() : visible;
         if (contexts.Length > 0)
         {
-            ContextSummary.Text = $"{contexts.Length} active {(contexts.Length == 1 ? "session" : "sessions")}   ·   Peak {Num(contexts.Max(c => c.UsedPercent))}%";
+            ContextSummary.Text = now < focusNotice.Until && focusNotice.Text.Length > 0
+                ? focusNotice.Text
+                : $"{contexts.Length} {(viewingHidden ? "hidden" : "visible")} {(contexts.Length == 1 ? "session" : "sessions")}   ·   Peak {Num(contexts.Max(c => c.UsedPercent))}%";
             ContextHeader.Visibility = ContextRows.Visibility = Visibility.Visible;
             EmptyContext.Visibility = Visibility.Collapsed;
             ContextRows.ItemsSource = contexts.Select(c => ContextRow(c, now)).ToArray();
         }
         else
         {
-            ContextSummary.Text = "Interactive sessions   ·   3h window";
+            ContextSummary.Text = "Interactive sessions";
             ContextHeader.Visibility = ContextRows.Visibility = Visibility.Collapsed;
             ContextRows.ItemsSource = null;
             EmptyContext.Visibility = Visibility.Visible;
             string captureState;
             try { captureState = integration.Status(); } catch { captureState = ""; }
-            EmptyContext.Text = captureState == "Off"
-                ? "No active interactive sessions in the last 3 hours. Enable Antigravity status-line capture in Data sources to track CLI context."
-                : "No active interactive Codex or Antigravity sessions in the last 3 hours. Spawned subagents and headless runs are excluded.";
+            EmptyContext.Text = hiddenCount > 0
+                ? "All sessions are hidden. Choose Show hidden sessions to restore a row."
+                : captureState == "Off"
+                ? "Waiting for a session reading. Enable Antigravity status-line capture in Data sources to track CLI context."
+                : "Waiting for a Codex or Antigravity session reading. Spawned subagents and headless runs are excluded.";
         }
         ChartTitle.Text = chart == null ? "Usage history" : $"{chart.Current.Provider}   /   {chart.Current.Name}";
-        ShowPace();
+        ShowPace(now);
         DrawChart();
     }
 
-    void ShowPace()
+    void ShowPace(long now)
     {
         PaceMeter.Visibility = Visibility.Hidden;
+        ForecastLeft.Visibility = ForecastMeter.Visibility = ForecastRight.Visibility = Visibility.Collapsed;
         Actual.Text = Sustainable.Text = Comparison.Text = Detail.Text = "";
+        ForecastActual.Text = ForecastSub.Text = ForecastComparison.Text = ForecastDetail.Text = "";
         if (chart == null) return;
         var c = chart.Current;
         bool percent = c.Used != null;
@@ -297,27 +351,98 @@ public partial class MainWindow : Window
             Comparison.Text = chart.Measured.HasValue ? $"Early   {Rate(chart.Measured, percent)}" : "";
             return;
         }
-        Actual.Text = chart.Measured.HasValue ? $"Measured   {Rate(chart.Measured, percent)}" : "Waiting for measured pace";
+        Actual.Text = chart.Measured.HasValue ? $"Live pace   {Rate(chart.Measured, percent)}" : "Waiting for live pace";
         Sustainable.Text = chart.Budget.HasValue ? $"Sustainable now   {Rate(chart.Budget, percent)}"
             : "Sustainable pace needs a reset time.";
         Comparison.Text = chart.Status;
-        if (chart.Measured is not double actual || chart.Budget is not > 0) return;
-        double ratio = actual / chart.Budget.Value;
-        double fill = Math.Clamp(ratio / 2, 0, 1);
-        PaceFill.Width = new GridLength(fill, GridUnitType.Star);
-        PaceRest.Width = new GridLength(1 - fill, GridUnitType.Star);
-        PaceColor.Background = ratio > 1 ? Brushes.Chocolate : Brushes.Teal;
+        if (chart.Measured is not double actual || chart.Budget is not double budget || budget <= 0)
+        {
+            if (chart.Rate.HasValue)
+                Detail.Text = $"48h avg {Rate(chart.Rate, percent)}   ·   {count} {(count == 1 ? "reading" : "readings")}" +
+                    (percent ? "   ·   pp = percentage points" : "");
+            return;
+        }
+        double liveRatio = actual / budget;
+        double liveFill = Math.Clamp(liveRatio / 2, 0, 1);
+        PaceFill.Width = new GridLength(liveFill, GridUnitType.Star);
+        PaceRest.Width = new GridLength(1 - liveFill, GridUnitType.Star);
+        PaceColor.Background = c.Provider == "Codex" ? CodexLiveBrush : AgyLiveBrush;
         PaceMeter.Visibility = Visibility.Visible;
-        Comparison.Text = ratio == 0 ? "No recent burn" : $"{ratio:0.##}× sustainable pace";
+        Comparison.Text = liveRatio == 0 ? "No live burn" : $"{liveRatio:0.##}× sustainable (live)";
         Detail.Text = (chart.Rate.HasValue ? $"48h avg {Rate(chart.Rate, percent)}   ·   " : "") +
             $"{count} {(count == 1 ? "reading" : "readings")}" +
             (percent ? "   ·   pp = percentage points" : "");
+
+        if (chart.ForecastPace is not double forecastPace || chart.Projected is not double projected ||
+            c.Reset is not long resetTime || resetTime <= now) return;
+        ForecastLeft.Visibility = ForecastMeter.Visibility = ForecastRight.Visibility = Visibility.Visible;
+        ForecastActual.Text = $"Forecast pace   {Rate(forecastPace, percent)}";
+        ForecastSub.Text = chart.Exhaustion is long limit
+            ? $"Est. full {Local(limit, "dd MMM HH:mm")}"
+            : $"Non-linear   ·   {Duration(resetTime - now)} to reset";
+        double forecastRatio = forecastPace / budget;
+        double forecastFill = Math.Clamp(forecastRatio / 2, 0, 1);
+        ForecastFill.Width = new GridLength(forecastFill, GridUnitType.Star);
+        ForecastRest.Width = new GridLength(1 - forecastFill, GridUnitType.Star);
+        bool over = chart.Exhaustion != null;
+        ForecastColor.Background = over ? OverBudgetBarBrush : (c.Provider == "Codex" ? CodexForecastBrush : AgyForecastBrush);
+        ForecastComparison.Foreground = over ? OverBudgetInkBrush : MetricInkBrush;
+        ForecastComparison.Text = forecastRatio == 0 ? "0× sustainable (forecast)" : $"{forecastRatio:0.##}× sustainable (forecast)";
+        bool fullHourLeft = resetTime - now > 3600 && chart.NextHour.HasValue;
+        if (c.Used is double usedNow)
+        {
+            if (fullHourLeft)
+            {
+                double next1h = chart.NextHour!.Value;
+                ForecastDetail.Text = $"Next 1h {Num(next1h)}% (+{Num(Math.Max(0, next1h - usedNow))} pp)   ·   Reset {Num(projected)}%";
+            }
+            else
+            {
+                ForecastDetail.Text = $"To reset +{Num(Math.Max(0, projected - usedNow))} pp   ·   Reset {Num(projected)}%";
+            }
+        }
+        else if (c.Remaining is double remNow)
+        {
+            if (fullHourLeft)
+            {
+                double next1h = chart.NextHour!.Value;
+                ForecastDetail.Text = $"Next 1h {Num(next1h)} left (-{Num(Math.Max(0, remNow - next1h))})   ·   Reset {Num(projected)} left";
+            }
+            else
+            {
+                ForecastDetail.Text = $"To reset -{Num(Math.Max(0, remNow - projected))}   ·   Reset {Num(projected)} left";
+            }
+        }
     }
 
     void ChooseRow(object sender, RoutedEventArgs e)
     {
         selected = ((RadioButton)sender).Tag as string;
         Render();
+    }
+
+    async void FocusContextSession(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: SessionContext s }) return;
+        string key = $"{s.Provider}/{s.Session}";
+        if (!focusing.Add(key)) return;
+        try
+        {
+            TerminalFocus.AllowAnyForeground();
+            bool ok = await TerminalFocus.FocusAsync(s);
+            if (stopping) return;
+            if (ok)
+            {
+                focusNotice = ("", 0);
+            }
+            else
+            {
+                string label = string.IsNullOrEmpty(s.Folder) ? s.Model : s.Folder;
+                focusNotice = ($"No open terminal found for {label}", DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 6);
+                ContextSummary.Text = focusNotice.Text;
+            }
+        }
+        finally { focusing.Remove(key); }
     }
 
     void RangeChanged(object sender, SelectionChangedEventArgs e) => Render();
@@ -456,7 +581,7 @@ public partial class MainWindow : Window
         var clear = new Button { Content = "Clear usage history" };
         clear.Click += (_, _) =>
         {
-            if (MessageBox.Show(dialog, "Clear both providers' local history and wait for new readings?", Title,
+            if (MessageBox.Show(dialog, "Clear both providers' usage history, saved sessions and visibility settings?", Title,
                 MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
             clearPending = true;
             Refresh(true);

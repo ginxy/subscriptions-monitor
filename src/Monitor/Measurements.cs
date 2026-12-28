@@ -4,42 +4,24 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Subscriptions;
 
 public sealed record SessionContext(string Provider, string Session, string Folder, string Model,
-    double UsedPercent, long? UsedTokens, long? WindowTokens, string State, long Time)
+    double UsedPercent, long? UsedTokens, long? WindowTokens, string State, long Time,
+    int? Pid = null, string? PTermId = null, bool Hidden = false)
 {
-    public const int MaxIdleSeconds = 3 * 3600;
+    public string Key => $"{Provider}/{Session}";
     public bool IsWorking => State is "working" or "thinking" or "tool_use" or "reviewing";
     public string Title => string.IsNullOrEmpty(Folder) ? Model : $"{Folder} · {Model}";
     public string CompactionHint => UsedPercent >= 80 ? "Compact recommended" :
         UsedPercent >= 60 ? "Consider /compact" : "Healthy";
 
-    public static SessionContext[] SelectActive(IEnumerable<SessionContext> items, long now, long minTime = 0)
-    {
-        long cutoff = Math.Max(minTime, now - MaxIdleSeconds);
-        var valid = items.Where(s => s != null && s.Time >= cutoff && s.Time <= now + 60 &&
-                !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Model) &&
-                double.IsFinite(s.UsedPercent) && s.UsedPercent is >= 0 and <= 100)
-            .GroupBy(s => $"{s.Provider}/{s.Session}", StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.OrderByDescending(s => s.Time).First())
-            .ToList();
-
-        var kept = new List<SessionContext>();
-        foreach (var group in valid.GroupBy(s => string.IsNullOrEmpty(s.Folder)
-            ? $"*{s.Provider}/{s.Session}" : $"{s.Provider}:{s.Folder}", StringComparer.OrdinalIgnoreCase))
-        {
-            var ordered = group.OrderByDescending(s => s.Time).ToArray();
-            kept.Add(ordered[0]);
-            for (int i = 1; i < ordered.Length; i++)
-                if (ordered[i].IsWorking && now - ordered[i].Time <= 300)
-                    kept.Add(ordered[i]);
-        }
-        return kept.OrderByDescending(s => Math.Round(s.UsedPercent, 1))
-            .ThenByDescending(s => s.Time)
-            .ToArray();
-    }
+    public bool ValidAt(long now, long since) =>
+        Provider is "Codex" or "Antigravity" && Time >= since && Time > 0 && Time <= now + 60 &&
+        !string.IsNullOrWhiteSpace(Session) && !string.IsNullOrWhiteSpace(Model) &&
+        UsedPercent is >= 0 and <= 100;
 }
 
 public sealed class CodexSessionState
@@ -76,6 +58,9 @@ public sealed class CodexSessionState
 public sealed record Reading(string Provider, string Key, int Minutes, long Time, long? Reset,
     double? Used, double? Remaining = null, bool Disabled = false)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FromReport { get; init; }
+    internal bool GeminiWeekly => Provider == "Antigravity" && Key == "gemini-weekly";
     public string Id => $"{Provider}/{Key}/{Minutes}";
     public double? Level => Used ?? (Remaining is double n ? -n : null);
     public string Window => Minutes switch
@@ -260,7 +245,8 @@ public static class Parse
 
     private record Bucket(double? Fraction, double? Remaining, long? Reset, bool Disabled);
     private record Snapshot(DateTimeOffset Observed, Dictionary<string,Bucket> Buckets);
-    private record StoredSession(string? Folder, string? Model, double? UsedPercent, long? UsedTokens, long? WindowTokens, string? State, long? Observed);
+    private record StoredSession(string? Folder, string? Model, double? UsedPercent, long? UsedTokens,
+        long? WindowTokens, string? State, long? Observed, int? Pid = null, string? PTermId = null);
     private record SessionsSnapshot(Dictionary<string, StoredSession>? Sessions);
 
     public static List<Reading> Antigravity(byte[] data)
@@ -295,7 +281,11 @@ public static class Parse
             var state = rawState is "idle" or "working" or "thinking" or "tool_use" or "reviewing" ? rawState : "idle";
             long? used = s.UsedTokens is >= 0 ? s.UsedTokens : null;
             long? win = s.WindowTokens is > 0 ? s.WindowTokens : null;
-            result.Add(new("Antigravity", key, folder, model, s.UsedPercent.Value, used, win, state, time.Value));
+            int? pid = s.Pid is > 0 ? s.Pid : null;
+            var rawPTerm = s.PTermId?.Trim();
+            string? pterm = rawPTerm is { Length: >= 6 and <= 16 } && rawPTerm.All(char.IsAsciiHexDigit)
+                ? rawPTerm.ToLowerInvariant() : null;
+            result.Add(new("Antigravity", key, folder, model, s.UsedPercent.Value, used, win, state, time.Value, pid, pterm));
         }
         return result;
     }
@@ -314,16 +304,82 @@ public sealed class Trend
     public double? Rate { get; }
     public double? Budget { get; }
     public double? Projected { get; }
+    public double? ForecastPace { get; }
+    public double? NextHour { get; }
     public long? Exhaustion { get; }
     public double Hours { get; }
     public string Status { get; }
     public bool Expired { get; }
     public bool Stale { get; }
+    public Reading? Unconfirmed { get; }
     public bool NeedsData => Status == NeedDataStatus;
 
     static bool SameCycle(Reading a, Reading b) =>
         a.Reset != null && b.Reset != null ? Math.Abs(a.Reset.Value - b.Reset.Value) <= 60 :
         a.Reset == b.Reset && !(b.Level < a.Level - 5);
+
+    const double Jump = 5; // percentage points in one weekly snapshot
+    const int ConfirmationWindow = 2 * 3600;
+
+    // Terminals can replay different cached balances with the same reset time.
+    // A report or two distinct, nearby new levels can establish a changed balance.
+    static Reading[] ConfirmWeeklyBalances(Reading[] readings)
+    {
+        var accepted = new List<Reading>(readings.Length);
+        var seen = new HashSet<double>();
+        Reading? pending = null;
+        int pendingIndex = 0;
+        foreach (var r in readings)
+        {
+            if (accepted.Count == 0 || r.Disabled || r.Used == null || r.Reset == null ||
+                accepted[^1].Disabled || accepted[^1].Used == null || !SameCycle(accepted[^1], r))
+            {
+                seen.Clear();
+                pending = null;
+            }
+            else if (r.FromReport)
+                pending = null;
+            else if (Math.Abs(r.Used.Value - accepted[^1].Used!.Value) >= Jump)
+            {
+                // An exact replay is not independent confirmation.
+                if (seen.Contains(Math.Round(r.Used.Value, 4))) continue;
+                if (pending == null || r.Time - pending.Time > ConfirmationWindow ||
+                    Math.Abs(r.Used.Value - pending.Used!.Value) >= Jump)
+                {
+                    pending = r;
+                    pendingIndex = accepted.Count;
+                    continue;
+                }
+                if (Math.Round(r.Used.Value, 4) == Math.Round(pending.Used.Value, 4)) continue;
+                // Drop intervening replies from the former balance, preserving the
+                // first observation time for the new pace.
+                accepted.RemoveRange(pendingIndex, accepted.Count - pendingIndex);
+                accepted.Add(pending);
+                seen.Add(Math.Round(pending.Used.Value, 4));
+                pending = null;
+            }
+            if (r.Used is double level) seen.Add(Math.Round(level, 4));
+            accepted.Add(r);
+        }
+        return accepted.ToArray();
+    }
+
+    // Keep the actual balances for display. For rates only, bridge a confirmed
+    // credit so it neither erases earlier consumption nor counts as a new burst.
+    static void BridgeWeeklyCredits(Reading[] pace)
+    {
+        double credit = 0;
+        var prev = pace[0];
+        for (int i = 1; i < pace.Length; i++)
+        {
+            var r = pace[i];
+            if (r.Reset == null || !SameCycle(prev, r)) credit = 0;
+            else if (prev.Used - r.Used >= Jump)
+                credit += prev.Used!.Value - r.Used!.Value;
+            if (credit > 0) pace[i] = r with { Used = r.Used + credit };
+            prev = r;
+        }
+    }
 
     public Trend(Reading[] sorted, long now, int hours)
     {
@@ -354,6 +410,12 @@ public sealed class Trend
             if (cleaned.Count > 0) fresh = cleaned.ToArray();
         }
 
+        if (fresh[^1].GeminiWeekly)
+        {
+            var latest = fresh[^1];
+            fresh = ConfirmWeeklyBalances(fresh);
+            if (latest != fresh[^1]) Unconfirmed = latest;
+        }
         Current = fresh[^1];
         var c = Current;
         Expired = c.Reset <= now;
@@ -364,12 +426,15 @@ public sealed class Trend
         if (c.Disabled) { Status = "Disabled"; return; }
         if (Expired) { Status = "Awaiting new window"; return; }
         if (c.Level == null || usable.Length == 0) { Status = "No quota data"; return; }
+        if (c.GeminiWeekly && c.Used.HasValue) BridgeWeeklyCredits(usable);
 
         double left = c.Used.HasValue ? 100 - c.Used.Value : c.Remaining!.Value;
         if (c.Reset > now) Budget = left * 3600 / (c.Reset.Value - now);
         if (left <= 0)
         {
             Projected = c.Used.HasValue ? 100 : 0;
+            NextHour = Projected;
+            ForecastPace = 0;
             Status = "Limit reached";
             return;
         }
@@ -407,7 +472,7 @@ public sealed class Trend
         if (anchorTime.HasValue)
         {
             Hours = (c.Time - anchorTime.Value) / 3600d;
-            double rObs = Math.Max(0, (c.Level.Value - anchorLevel) / Hours);
+            double rObs = Math.Max(0, (cycle[^1].Level!.Value - anchorLevel) / Hours);
             Measured = rObs * Math.Exp(-silent / Tau);
         }
 
@@ -531,11 +596,15 @@ public sealed class Trend
 
         double rNow = Measured.Value;
         Rate = rAvg;
+        double Burn(double h) => Math.Max(0, rAvg * h + (rNow - rAvg) * Tau * (1 - Math.Exp(-h / Tau)));
+        double burn1h = Burn(1d);
+        NextHour = c.Used != null ? Math.Clamp(c.Used.Value + burn1h, c.Used.Value, 100)
+            : Math.Clamp(left - burn1h, 0, left);
         if (c.Reset == null) { Status = "Reset unknown"; return; }
 
         double H = Math.Max(0, (c.Reset.Value - now) / 3600d);
-        double Burn(double h) => Math.Max(0, rAvg * h + (rNow - rAvg) * Tau * (1 - Math.Exp(-h / Tau)));
         double expected = Burn(H);
+        ForecastPace = H > 1e-6 ? expected / H : Math.Max(0, rNow);
         Projected = c.Used != null ? Math.Clamp(c.Used.Value + expected, c.Used.Value, 100)
             : Math.Clamp(left - expected, 0, left);
 
